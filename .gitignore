@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+.DS_Store
+.env
+*.db
+*.db-wal
+*.db-shm
