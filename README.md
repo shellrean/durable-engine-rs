@@ -15,6 +15,8 @@
 
 An embedded durable execution framework for writing crash-resilient, long-running workflows with Rust and Tokio.
 
+> **Status:** Early development (`0.x` pre-1.0). Core primitives are tested, but public APIs and storage schemas may still evolve across minor `0.x` releases.
+
 At a high level, it provides:
 
 * **Deterministic replay** over an append-only execution journal so committed steps are returned from history on replay instead of re-running (steps execute *at-least-once* across hard crashes between a side effect and its journal commit, so external calls should be idempotent).
@@ -37,7 +39,7 @@ Add `durable-engine` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-durable-engine = "0.1"
+durable-engine = "0.2"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
