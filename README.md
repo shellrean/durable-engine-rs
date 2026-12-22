@@ -1,5 +1,18 @@
 # Durable Engine
 
+[![Crates.io][crates-badge]][crates-url]
+[![Docs.rs][docs-badge]][docs-url]
+[![CI][ci-badge]][ci-url]
+[![License][license-badge]](#license)
+
+[crates-badge]: https://img.shields.io/crates/v/durable-engine.svg
+[crates-url]: https://crates.io/crates/durable-engine
+[docs-badge]: https://docs.rs/durable-engine/badge.svg
+[docs-url]: https://docs.rs/durable-engine
+[ci-badge]: https://github.com/shellrean/durable-engine-rs/actions/workflows/ci.yml/badge.svg
+[ci-url]: https://github.com/shellrean/durable-engine-rs/actions/workflows/ci.yml
+[license-badge]: https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg
+
 An embedded durable execution framework for writing crash-resilient, long-running workflows with Rust and Tokio.
 
 At a high level, it provides:
@@ -24,7 +37,7 @@ Add `durable-engine` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-durable-engine = { path = "crates/durable-engine" }
+durable-engine = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
