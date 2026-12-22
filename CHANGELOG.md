@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Workflow versioning (`ctx.patched` & `ctx.deprecate_patch`)**:
+  - Added `EntryKind::Patch { id: String }` (stored in existing `JSONB` `durable_journal.kind` — zero SQL migration required) for Temporal-style 3-phase zero-downtime workflow evolution.
+  - Added memoized `WorkflowContext::patched(&self, id: &str)` and `WorkflowContext::deprecate_patch(&self, id: &str)` so in-flight legacy histories replay safely while new runs take patched code paths.
+- **Offline CI history `Replayer`**:
+  - Added `Replayer`, `WorkflowHistory` (`new`, `from_record`, `from_json`), `ReplayMode::{Strict, Partial}`, and `ReplayOutcome::{Completed, Suspended, ReachedHistoryEnd, Failed}` in `durable-core` (re-exported in `durable_engine::prelude`), plus `DurableEngine::{replayer, replay_history, replay_journal}`.
+  - Backed by a sentinel `ReplayOnlyStorage` so offline replay never executes live step closures or touches a database; `WorkflowHistory::from_json` accepts both direct `WorkflowHistory` JSON and `durable-ui`'s `GET /api/workflows/{id}` `{ record, journal }` payload.
+  - Added runnable example `crates/durable-engine/examples/versioning_and_replay.rs`.
+- **`durable-ui` versioning & snapshot export**:
+  - Added distinct `PATCH` badge, color palette, and inspector support for `EntryKind::Patch` entries in the execution waterfall.
+  - Added a **Copy History JSON** button in the workflow detail panel to export `{ record, journal }` snapshots directly for `Replayer` CI tests.
+- **Benchmarks**:
+  - Added zero-dependency micro-benchmarks (`crates/durable-engine/benches/engine_bench.rs`) and release load benchmark runner (`crates/durable-engine/examples/benchmark.rs`) supporting both `InMemoryStorage` and `PostgresStorage`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
@@ -68,5 +84,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Concurrent task-queue-scoped worker pool (`WorkerConfig` / `WorkerHandle`) with background lease heartbeats and crash recovery.
 - `Storage` trait with `InMemoryStorage`, PostgreSQL `PostgresStorage` (`0001_init.sql`, `FOR UPDATE SKIP LOCKED`, row-level fencing), and reusable `conformance` test suite.
 
+[Unreleased]: https://github.com/shellrean/durable-engine-rs/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/shellrean/durable-engine-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/shellrean/durable-engine-rs/releases/tag/v0.1.0

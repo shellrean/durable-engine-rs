@@ -808,3 +808,98 @@ async fn internal_storage_errors_are_sanitized() {
     assert!(!serialized.contains("supersecret"));
     assert!(!serialized.contains("10.0.0.5"));
 }
+
+#[tokio::test]
+async fn patch_entry_and_replayer_history_snapshot_roundtrip() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let storage_dyn: Arc<dyn Storage> = storage.clone();
+
+    let engine = DurableEngine::builder_with_arc(storage_dyn.clone())
+        .register_fn(
+            "patched-wf",
+            |ctx: WorkflowContext, input: String| async move {
+                let suffix = if ctx.patched("v2-suffix").await? {
+                    ctx.step("compute-v2", || async { Ok(format!("{input}-v2")) })
+                        .await?
+                } else {
+                    ctx.step("compute-v1", || async { Ok(format!("{input}-v1")) })
+                        .await?
+                };
+                Ok(suffix)
+            },
+        )
+        .build();
+
+    let worker =
+        engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
+
+    engine
+        .start_by_name_with_id("wf-patch-1", "patched-wf", "order".to_string())
+        .await
+        .unwrap();
+
+    let out: String = engine
+        .wait_for_result("wf-patch-1", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(out, "order-v2");
+
+    let app = durable_ui::router(storage_dyn);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/workflows/wf-patch-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let raw_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let raw_json = String::from_utf8(raw_bytes.to_vec()).unwrap();
+
+    // Verify wire JSON shape for EntryKind::Patch.
+    let parsed: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(parsed["journal"][0]["kind"]["kind"], "patch");
+    assert_eq!(parsed["journal"][0]["kind"]["id"], "v2-suffix");
+
+    // Verify raw GET /api/workflows/{id} response feeds directly into WorkflowHistory::from_json
+    // and replays cleanly in Strict mode without executing any live closures.
+    let history = durable_core::WorkflowHistory::from_json(&raw_json).unwrap();
+    assert_eq!(history.workflow_id, "wf-patch-1");
+    assert_eq!(history.workflow_type, "patched-wf");
+    assert_eq!(history.journal.len(), 2);
+    assert!(matches!(
+        &history.journal[0].kind,
+        durable_core::EntryKind::Patch { id } if id == "v2-suffix"
+    ));
+
+    let replayer = durable_core::Replayer::new().register_fn(
+        "patched-wf",
+        |ctx: WorkflowContext, _input: String| async move {
+            let res = if ctx.patched("v2-suffix").await? {
+                ctx.step("compute-v2", || async {
+                    panic!("live closure must never execute during offline replay");
+                    #[allow(unreachable_code)]
+                    Ok(String::new())
+                })
+                .await?
+            } else {
+                unreachable!("history recorded patch v2-suffix");
+            };
+            Ok(res)
+        },
+    );
+
+    let outcome = replayer
+        .replay_json(&raw_json, durable_core::ReplayMode::Strict)
+        .await
+        .unwrap();
+    match outcome {
+        durable_core::ReplayOutcome::Completed(val) => assert_eq!(val, json!("order-v2")),
+        other => panic!("expected ReplayOutcome::Completed, got {other:?}"),
+    }
+
+    worker.shutdown().await;
+}

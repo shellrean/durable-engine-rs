@@ -1666,3 +1666,223 @@ async fn graceful_shutdown_drains_in_flight_steps_and_abort_stops_them() {
         .unwrap();
     assert_eq!(out, "drained");
 }
+
+// ---------------------------------------------------------------------------
+// Workflow Versioning (`patched` / `deprecate_patch`) & Offline `Replayer` Tests
+// ---------------------------------------------------------------------------
+
+struct CheckoutV1;
+
+#[async_trait]
+impl Workflow for CheckoutV1 {
+    const NAME: &'static str = "checkout";
+    type Input = String;
+    type Output = String;
+
+    async fn run(&self, ctx: WorkflowContext, order_id: String) -> DurableResult<String> {
+        let res = ctx
+            .step("reserve", || async { Ok(format!("res-{order_id}")) })
+            .no_retry()
+            .await?;
+        ctx.sleep("cooling", Duration::from_secs(3600)).await?;
+        let ship = ctx
+            .step("ship", || async { Ok(format!("{res}->shipped")) })
+            .no_retry()
+            .await?;
+        Ok(ship)
+    }
+}
+
+struct CheckoutV2Patched {
+    fraud_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Workflow for CheckoutV2Patched {
+    const NAME: &'static str = "checkout";
+    type Input = String;
+    type Output = String;
+
+    async fn run(&self, ctx: WorkflowContext, order_id: String) -> DurableResult<String> {
+        let res = ctx
+            .step("reserve", || async { Ok(format!("res-{order_id}")) })
+            .no_retry()
+            .await?;
+
+        let note = if ctx.patched("add-fraud-check").await? {
+            let calls = Arc::clone(&self.fraud_calls);
+            ctx.step("fraud-check", move || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok("fraud-ok".to_string())
+                }
+            })
+            .no_retry()
+            .await?
+        } else {
+            "legacy".to_string()
+        };
+
+        ctx.sleep("cooling", Duration::from_secs(3600)).await?;
+        let ship = ctx
+            .step("ship", || async { Ok(format!("{res}:{note}->shipped")) })
+            .no_retry()
+            .await?;
+        Ok(ship)
+    }
+}
+
+#[tokio::test]
+async fn versioning_patched_in_flight_upgrade_and_ci_replayer_verification() {
+    let (storage, clock) = InMemoryStorage::with_manual_clock(Utc::now());
+
+    // 1. Run V1 workflow to suspension AND a second V1 workflow to completion.
+    let engine_v1 = DurableEngine::builder(storage.clone())
+        .register(CheckoutV1)
+        .build();
+    let inflight_v1 = engine_v1
+        .start_with_id::<CheckoutV1>("ord-inflight", "inflight".into())
+        .await
+        .unwrap();
+    let completed_v1 = engine_v1
+        .start_with_id::<CheckoutV1>("ord-done", "done".into())
+        .await
+        .unwrap();
+
+    // Drive both V1 workflows into Suspended.
+    assert!(
+        engine_v1
+            .run_once("w1", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert!(
+        engine_v1
+            .run_once("w1", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+
+    // Complete only `completed_v1` by creating a completed snapshot via another isolated engine.
+    let (done_storage, done_clock) = InMemoryStorage::with_manual_clock(Utc::now());
+    let done_engine = DurableEngine::builder(done_storage.clone())
+        .register(CheckoutV1)
+        .build();
+    let h_done = done_engine
+        .start_with_id::<CheckoutV1>("ord-snapshot", "snap".into())
+        .await
+        .unwrap();
+    assert!(
+        done_engine
+            .run_once("w", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    done_clock.advance(Duration::from_secs(3601));
+    assert!(
+        done_engine
+            .run_once("w", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        h_done.wait(Duration::from_secs(1)).await.unwrap(),
+        "res-snap->shipped"
+    );
+
+    // 2. Verify completed V1 snapshot replays cleanly against V2 (`patched`) in Strict mode
+    // WITHOUT invoking any live step closure!
+    let replay_fraud_calls = Arc::new(AtomicUsize::new(0));
+    let v2_replayer = Replayer::new().register(CheckoutV2Patched {
+        fraud_calls: Arc::clone(&replay_fraud_calls),
+    });
+    let snap_record = h_done.record().await.unwrap().unwrap();
+    let snap_journal = h_done.journal().await.unwrap();
+    let snap_history = WorkflowHistory::from_record(&snap_record, snap_journal.clone());
+
+    // Also test parsing durable-ui's `{ "record": ..., "journal": [...] }` JSON format.
+    let ui_json = serde_json::to_string(&json!({
+        "record": snap_record,
+        "journal": snap_journal,
+    }))
+    .unwrap();
+    let outcome = v2_replayer
+        .replay_json(&ui_json, ReplayMode::Strict)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ReplayOutcome::Completed(ref v) if *v == json!("res-snap->shipped")
+    ));
+    assert_eq!(replay_fraud_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        v2_replayer
+            .replay(&snap_history, ReplayMode::Strict)
+            .await
+            .is_ok()
+    );
+
+    // 3. Upgrade live worker to V2: both suspended V1 workflows resume cleanly on the legacy branch,
+    // while a brand-new V2 workflow executes `fraud-check`!
+    let live_fraud_calls = Arc::new(AtomicUsize::new(0));
+    let engine_v2 = DurableEngine::builder(storage.clone())
+        .register(CheckoutV2Patched {
+            fraud_calls: Arc::clone(&live_fraud_calls),
+        })
+        .build();
+    let new_v2 = engine_v2
+        .start_with_id::<CheckoutV2Patched>("ord-v2", "v2".into())
+        .await
+        .unwrap();
+
+    // Turn 1 of `new_v2` runs reserve + fraud-check and parks on cooling.
+    assert!(
+        engine_v2
+            .run_once("w2", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert_eq!(live_fraud_calls.load(Ordering::SeqCst), 1);
+
+    // Advance 1h+1s -> all 3 workflows complete!
+    clock.advance(Duration::from_secs(3601));
+    for _ in 0..3 {
+        assert!(
+            engine_v2
+                .run_once("w2", Duration::from_secs(30), Duration::from_secs(10))
+                .await
+                .unwrap()
+        );
+    }
+
+    assert_eq!(
+        inflight_v1.wait(Duration::from_secs(1)).await.unwrap(),
+        "res-inflight:legacy->shipped"
+    );
+    assert_eq!(
+        completed_v1.wait(Duration::from_secs(1)).await.unwrap(),
+        "res-done:legacy->shipped"
+    );
+    assert_eq!(
+        new_v2.wait(Duration::from_secs(1)).await.unwrap(),
+        "res-v2:fraud-ok->shipped"
+    );
+    assert_eq!(
+        live_fraud_calls.load(Ordering::SeqCst),
+        1,
+        "fraud-check should run once for new V2 workflow and replay cleanly"
+    );
+
+    // 4. Verify `engine.replay_journal::<CheckoutV2Patched>` convenience helper.
+    let v2_journal = new_v2.journal().await.unwrap();
+    let replayed = engine_v2
+        .replay_journal::<CheckoutV2Patched>(&"v2".to_string(), v2_journal, ReplayMode::Strict)
+        .await
+        .unwrap();
+    assert!(matches!(
+        replayed,
+        ReplayOutcome::Completed(ref v) if *v == json!("res-v2:fraud-ok->shipped")
+    ));
+    assert_eq!(live_fraud_calls.load(Ordering::SeqCst), 1);
+}

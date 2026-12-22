@@ -1,5 +1,6 @@
 //! Deterministic execution context and replay engine for durable workflows.
 
+use std::collections::HashMap;
 use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -14,6 +15,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::error::{DurableError, DurableResult, StepResult};
+use crate::replayer::ReplayMode;
 use crate::retry::RetryPolicy;
 use crate::storage::Storage;
 use crate::types::{EntryKind, JournalEntry, StepOutcome, SuspendReason};
@@ -23,6 +25,16 @@ type StepMarker<Fut, T> = PhantomData<fn() -> (Fut, T)>;
 struct ReplayState {
     journal: Vec<JournalEntry>,
     cursor: u64,
+    patches: HashMap<String, bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionMode {
+    Live,
+    Replay {
+        mode: ReplayMode,
+        explicit_clock: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -113,6 +125,9 @@ struct PollTracker {
     next_suspend_token: u64,
     /// Durable wait recorded right before parking via `std::future::pending()`.
     pending_suspend: Option<(u64, SuspendReason)>,
+    /// Recorded in partial replay mode when execution reaches the end of the journal
+    /// and attempts the next unrecorded live operation.
+    history_end: Option<(usize, String)>,
     /// Sticky runtime/infrastructure error that cannot be swallowed by user code.
     fatal_error: Option<FatalError>,
 }
@@ -123,6 +138,7 @@ struct ContextInner {
     attempt: u32,
     claimed_at: DateTime<Utc>,
     claimed_instant: Instant,
+    mode: ExecutionMode,
     storage: Arc<dyn Storage>,
     /// Serializes journal-advancing operations so concurrent polls on a cloned
     /// `WorkflowContext` (e.g., `tokio::join!`) cannot race on `seq` / `cursor`.
@@ -188,6 +204,29 @@ impl WorkflowContext {
         journal: Vec<JournalEntry>,
         default_retry: RetryPolicy,
     ) -> Self {
+        Self::with_mode(
+            workflow_id,
+            worker_id,
+            attempt,
+            claimed_at,
+            ExecutionMode::Live,
+            storage,
+            journal,
+            default_retry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_mode(
+        workflow_id: String,
+        worker_id: String,
+        attempt: u32,
+        claimed_at: DateTime<Utc>,
+        mode: ExecutionMode,
+        storage: Arc<dyn Storage>,
+        journal: Vec<JournalEntry>,
+        default_retry: RetryPolicy,
+    ) -> Self {
         Self {
             inner: Arc::new(ContextInner {
                 workflow_id,
@@ -195,9 +234,14 @@ impl WorkflowContext {
                 attempt,
                 claimed_at,
                 claimed_instant: Instant::now(),
+                mode,
                 storage,
                 op_lock: tokio::sync::Mutex::new(()),
-                state: Mutex::new(ReplayState { journal, cursor: 0 }),
+                state: Mutex::new(ReplayState {
+                    journal,
+                    cursor: 0,
+                    patches: HashMap::new(),
+                }),
                 tracker: Mutex::new(PollTracker::default()),
                 default_retry,
             }),
@@ -274,12 +318,23 @@ impl WorkflowContext {
     /// a worker slot.
     pub async fn sleep(&self, name: impl Into<String>, duration: Duration) -> DurableResult<()> {
         let name = name.into();
-        let fire_at = {
+        let (fire_at, should_suspend) = {
             let _op = self.inner.op_lock.lock().await;
             self.check_fatal_error()?;
-            self.resolve_or_record_timer_locked(name, duration).await?
+            let fire_at = match self
+                .resolve_or_record_timer_locked(name.clone(), duration)
+                .await?
+            {
+                Some(fire_at) => fire_at,
+                None => {
+                    drop(_op);
+                    self.park_history_end(format!("timer:{name}")).await;
+                }
+            };
+            let should_suspend = self.timer_should_suspend(fire_at)?;
+            (fire_at, should_suspend)
         };
-        if self.server_now() < fire_at {
+        if should_suspend {
             self.park_suspended(SuspendReason::Timer { wake_at: fire_at })
                 .await;
         }
@@ -317,8 +372,25 @@ impl WorkflowContext {
                 return Ok(val);
             }
 
-            if let Some(val) = self.try_consume_signal_locked::<T>(&signal_name).await? {
-                return Ok(val);
+            match self.inner.mode {
+                ExecutionMode::Live => {
+                    if let Some(val) = self.try_consume_signal_locked::<T>(&signal_name).await? {
+                        return Ok(val);
+                    }
+                }
+                ExecutionMode::Replay {
+                    mode: ReplayMode::Strict,
+                    ..
+                } => {
+                    return Err(self.replay_end_non_determinism(&expected)?);
+                }
+                ExecutionMode::Replay {
+                    mode: ReplayMode::Partial,
+                    ..
+                } => {
+                    // A suspended workflow waiting on `wait_signal` has no trailing journal
+                    // entry, so partial replay surfaces `ReplayOutcome::Suspended(Signal)`.
+                }
             }
         }
 
@@ -404,34 +476,80 @@ impl WorkflowContext {
                     }
 
                     // Woke up from suspension: check signal first, then deadline.
-                    if let Some(val) = self.try_consume_signal_locked::<T>(&signal_name).await? {
-                        return Ok(Some(val));
-                    }
+                    match self.inner.mode {
+                        ExecutionMode::Live => {
+                            if let Some(val) =
+                                self.try_consume_signal_locked::<T>(&signal_name).await?
+                            {
+                                return Ok(Some(val));
+                            }
 
-                    if self.server_now() >= fire_at {
-                        self.commit_new_entry_locked(EntryKind::Timeout { name: signal_name })
-                            .await?;
-                        return Ok(None);
-                    }
+                            if self.server_now() >= fire_at {
+                                self.commit_new_entry_locked(EntryKind::Timeout {
+                                    name: signal_name,
+                                })
+                                .await?;
+                                return Ok(None);
+                            }
 
-                    fire_at
+                            fire_at
+                        }
+                        ExecutionMode::Replay {
+                            mode: ReplayMode::Strict,
+                            ..
+                        } => {
+                            return Err(self.replay_end_non_determinism(&expected_outcome)?);
+                        }
+                        ExecutionMode::Replay {
+                            mode: ReplayMode::Partial,
+                            explicit_clock,
+                        } => {
+                            if explicit_clock && self.server_now() >= fire_at {
+                                drop(_op);
+                                self.park_history_end(format!("timeout:{signal_name}"))
+                                    .await;
+                            }
+                            fire_at
+                        }
+                    }
                 }
                 None => {
-                    // First live execution: fast-path check for an already-buffered valid signal.
-                    if let Some(val) = self.try_consume_signal_locked::<T>(&signal_name).await? {
-                        return Ok(Some(val));
+                    match self.inner.mode {
+                        ExecutionMode::Live => {
+                            // First live execution: fast-path check for an already-buffered valid signal.
+                            if let Some(val) =
+                                self.try_consume_signal_locked::<T>(&signal_name).await?
+                            {
+                                return Ok(Some(val));
+                            }
+
+                            // No signal buffered yet: record the deterministic deadline timer.
+                            let fire_at = self.record_new_timer_locked(timer_name, timeout).await?;
+
+                            if self.server_now() >= fire_at {
+                                self.commit_new_entry_locked(EntryKind::Timeout {
+                                    name: signal_name,
+                                })
+                                .await?;
+                                return Ok(None);
+                            }
+
+                            fire_at
+                        }
+                        ExecutionMode::Replay {
+                            mode: ReplayMode::Strict,
+                            ..
+                        } => {
+                            return Err(self.replay_end_non_determinism(&expected_first)?);
+                        }
+                        ExecutionMode::Replay {
+                            mode: ReplayMode::Partial,
+                            ..
+                        } => {
+                            drop(_op);
+                            self.park_history_end(format!("timer:{timer_name}")).await;
+                        }
                     }
-
-                    // No signal buffered yet: record the deterministic deadline timer.
-                    let fire_at = self.record_new_timer_locked(timer_name, timeout).await?;
-
-                    if self.server_now() >= fire_at {
-                        self.commit_new_entry_locked(EntryKind::Timeout { name: signal_name })
-                            .await?;
-                        return Ok(None);
-                    }
-
-                    fire_at
                 }
             }
         };
@@ -453,6 +571,144 @@ impl WorkflowContext {
     /// Durable v4 UUID generator that replays identically across crashes.
     pub async fn uuid(&self) -> DurableResult<Uuid> {
         self.side_effect("uuid:v4", Uuid::new_v4).await
+    }
+
+    /// Check whether a workflow code patch `id` is enabled for this execution, enabling safe
+    /// zero-downtime evolution of long-running workflows without triggering
+    /// [`DurableError::NonDeterminism`].
+    ///
+    /// # 3-Phase Evolution Lifecycle
+    /// 1. **Introduce (`patched`)**: Branch new vs. legacy logic on `if ctx.patched("id").await?`.
+    ///    - In-flight workflows recorded before the patch replay `Ok(false)` (without advancing
+    ///      the journal cursor) and continue along the legacy branch.
+    ///    - New workflows (and workflows reaching this point for the first time) record an
+    ///      [`EntryKind::Patch`] marker and take the `true` branch.
+    /// 2. **Deprecate (`deprecate_patch`)**: Once all pre-patch workflows have finished, remove
+    ///    the legacy `else` branch and call [`Self::deprecate_patch`] instead.
+    /// 3. **Remove**: Once all workflows containing the `Patch` marker have finished, remove
+    ///    the `deprecate_patch` call completely.
+    ///
+    /// Repeated calls with the same `id` within a single workflow execution are memoized and
+    /// return the same decision without writing duplicate markers.
+    pub async fn patched(&self, id: &str) -> DurableResult<bool> {
+        let _op = self.inner.op_lock.lock().await;
+        self.check_fatal_error()?;
+
+        {
+            let mut state = self.lock_state()?;
+            if let Some(&decision) = state.patches.get(id) {
+                return Ok(decision);
+            }
+
+            let idx = state.cursor as usize;
+            if idx < state.journal.len() {
+                let seq = state.cursor;
+                let entry = &state.journal[idx];
+                if entry.seq != seq {
+                    let err = DurableError::NonDeterminism {
+                        workflow_id: self.inner.workflow_id.clone(),
+                        seq,
+                        expected: format!("seq:{seq} (patch:{id})"),
+                        found: format!("seq:{} ({})", entry.seq, entry.kind.descriptor()),
+                    };
+                    self.record_fatal(&err);
+                    return Err(err);
+                }
+
+                if matches!(&entry.kind, EntryKind::Patch { id: recorded } if recorded == id) {
+                    state.cursor += 1;
+                    state.patches.insert(id.to_owned(), true);
+                    debug!(
+                        workflow_id = %self.inner.workflow_id,
+                        seq,
+                        patch = %id,
+                        "replayed workflow patch marker (enabled)"
+                    );
+                    return Ok(true);
+                }
+
+                // Older workflow history recorded before this patch existed: keep cursor intact.
+                state.patches.insert(id.to_owned(), false);
+                debug!(
+                    workflow_id = %self.inner.workflow_id,
+                    seq,
+                    patch = %id,
+                    "replaying pre-patch workflow history (disabled)"
+                );
+                return Ok(false);
+            }
+        }
+
+        // Frontier (`cursor == journal.len()`): live execution writes the patch marker.
+        match self.inner.mode {
+            ExecutionMode::Live => {
+                self.commit_new_entry_locked(EntryKind::Patch { id: id.to_owned() })
+                    .await?;
+                self.lock_state()?.patches.insert(id.to_owned(), true);
+                Ok(true)
+            }
+            ExecutionMode::Replay {
+                mode: ReplayMode::Strict,
+                ..
+            } => {
+                // Completed history ended without this patch marker -> legacy branch.
+                self.lock_state()?.patches.insert(id.to_owned(), false);
+                Ok(false)
+            }
+            ExecutionMode::Replay {
+                mode: ReplayMode::Partial,
+                ..
+            } => {
+                drop(_op);
+                self.park_history_end(format!("patch:{id}")).await;
+            }
+        }
+    }
+
+    /// Consume an optional legacy [`EntryKind::Patch`] marker for `id` during Phase 2 of
+    /// workflow versioning without writing new markers on live executions.
+    ///
+    /// Once all workflows started before [`Self::patched`] have completed, replace
+    /// `if ctx.patched(id).await? { new } else { old }` with `ctx.deprecate_patch(id).await?; new`.
+    /// Existing histories with the `Patch` marker advance past it cleanly, while new runs write
+    /// no marker so the call can later be deleted once all marked histories finish.
+    pub async fn deprecate_patch(&self, id: &str) -> DurableResult<()> {
+        let _op = self.inner.op_lock.lock().await;
+        self.check_fatal_error()?;
+
+        let mut state = self.lock_state()?;
+        if state.patches.contains_key(id) {
+            return Ok(());
+        }
+
+        let idx = state.cursor as usize;
+        if idx < state.journal.len() {
+            let seq = state.cursor;
+            let entry = &state.journal[idx];
+            if entry.seq != seq {
+                let err = DurableError::NonDeterminism {
+                    workflow_id: self.inner.workflow_id.clone(),
+                    seq,
+                    expected: format!("seq:{seq} (deprecated patch:{id})"),
+                    found: format!("seq:{} ({})", entry.seq, entry.kind.descriptor()),
+                };
+                self.record_fatal(&err);
+                return Err(err);
+            }
+
+            if matches!(&entry.kind, EntryKind::Patch { id: recorded } if recorded == id) {
+                state.cursor += 1;
+                debug!(
+                    workflow_id = %self.inner.workflow_id,
+                    seq,
+                    patch = %id,
+                    "consumed deprecated workflow patch marker"
+                );
+            }
+        }
+
+        state.patches.insert(id.to_owned(), true);
+        Ok(())
     }
 
     /// Record any deterministic-on-replay synchronous side effect (e.g., clock or random seed).
@@ -479,11 +735,26 @@ impl WorkflowContext {
             return Ok(val);
         }
 
-        let value = f();
-        let json = serde_json::to_value(&value)?;
-        self.commit_new_entry_locked(EntryKind::SideEffect { name, value: json })
-            .await?;
-        Ok(value)
+        match self.inner.mode {
+            ExecutionMode::Live => {
+                let value = f();
+                let json = serde_json::to_value(&value)?;
+                self.commit_new_entry_locked(EntryKind::SideEffect { name, value: json })
+                    .await?;
+                Ok(value)
+            }
+            ExecutionMode::Replay {
+                mode: ReplayMode::Strict,
+                ..
+            } => Err(self.replay_end_non_determinism(&expected)?),
+            ExecutionMode::Replay {
+                mode: ReplayMode::Partial,
+                ..
+            } => {
+                drop(_op);
+                self.park_history_end(expected).await;
+            }
+        }
     }
 
     pub(crate) async fn execute_step<'a, F, Fut, T>(
@@ -522,24 +793,39 @@ impl WorkflowContext {
             return Ok(val);
         }
 
-        let outcome = self.run_with_retries(&name, &policy, &mut f).await;
-        match outcome {
-            Ok(val) => {
-                let json = serde_json::to_value(&val)?;
-                self.commit_new_entry_locked(EntryKind::Step {
-                    name,
-                    outcome: StepOutcome::Ok(json),
-                })
-                .await?;
-                Ok(val)
+        match self.inner.mode {
+            ExecutionMode::Live => {
+                let outcome = self.run_with_retries(&name, &policy, &mut f).await;
+                match outcome {
+                    Ok(val) => {
+                        let json = serde_json::to_value(&val)?;
+                        self.commit_new_entry_locked(EntryKind::Step {
+                            name,
+                            outcome: StepOutcome::Ok(json),
+                        })
+                        .await?;
+                        Ok(val)
+                    }
+                    Err(message) => {
+                        self.commit_new_entry_locked(EntryKind::Step {
+                            name: name.clone(),
+                            outcome: StepOutcome::Err(message.clone()),
+                        })
+                        .await?;
+                        Err(DurableError::StepFailed { name, message })
+                    }
+                }
             }
-            Err(message) => {
-                self.commit_new_entry_locked(EntryKind::Step {
-                    name: name.clone(),
-                    outcome: StepOutcome::Err(message.clone()),
-                })
-                .await?;
-                Err(DurableError::StepFailed { name, message })
+            ExecutionMode::Replay {
+                mode: ReplayMode::Strict,
+                ..
+            } => Err(self.replay_end_non_determinism(&expected)?),
+            ExecutionMode::Replay {
+                mode: ReplayMode::Partial,
+                ..
+            } => {
+                drop(_op);
+                self.park_history_end(expected).await;
             }
         }
     }
@@ -590,7 +876,7 @@ impl WorkflowContext {
         &self,
         name: String,
         duration: Duration,
-    ) -> DurableResult<DateTime<Utc>> {
+    ) -> DurableResult<Option<DateTime<Utc>>> {
         let expected = format!("timer:{name}");
 
         if let Some(fire_at) = self.try_replay_with(&expected, |seq, kind| match kind {
@@ -603,10 +889,87 @@ impl WorkflowContext {
             }
             _ => None,
         })? {
-            return Ok(fire_at);
+            return Ok(Some(fire_at));
         }
 
-        self.record_new_timer_locked(name, duration).await
+        match self.inner.mode {
+            ExecutionMode::Live => Ok(Some(self.record_new_timer_locked(name, duration).await?)),
+            ExecutionMode::Replay {
+                mode: ReplayMode::Strict,
+                ..
+            } => Err(self.replay_end_non_determinism(&expected)?),
+            ExecutionMode::Replay {
+                mode: ReplayMode::Partial,
+                ..
+            } => Ok(None),
+        }
+    }
+
+    fn timer_should_suspend(&self, fire_at: DateTime<Utc>) -> DurableResult<bool> {
+        match self.inner.mode {
+            ExecutionMode::Live => Ok(self.server_now() < fire_at),
+            ExecutionMode::Replay {
+                mode: ReplayMode::Strict,
+                explicit_clock,
+            } => {
+                if explicit_clock {
+                    Ok(self.server_now() < fire_at)
+                } else {
+                    // In Strict replay without an explicit clock override, recorded timers in
+                    // completed histories are treated as elapsed (even for ManualClock futures).
+                    Ok(false)
+                }
+            }
+            ExecutionMode::Replay {
+                mode: ReplayMode::Partial,
+                explicit_clock,
+            } => {
+                if explicit_clock {
+                    return Ok(self.server_now() < fire_at);
+                }
+                let state = self.lock_state()?;
+                // If subsequent journal entries exist, this timer already fired in history;
+                // if this timer is the final entry, the snapshot was parked on it.
+                Ok((state.cursor as usize) >= state.journal.len())
+            }
+        }
+    }
+
+    fn replay_end_non_determinism(&self, expected: &str) -> DurableResult<DurableError> {
+        let seq = self.next_seq()?;
+        let err = DurableError::NonDeterminism {
+            workflow_id: self.inner.workflow_id.clone(),
+            seq,
+            expected: expected.to_string(),
+            found: "<end of journal>".to_string(),
+        };
+        self.record_fatal(&err);
+        Ok(err)
+    }
+
+    async fn park_history_end(&self, next_operation: String) -> ! {
+        let replayed_entries = self.cursor() as usize;
+        {
+            let mut tracker = self.lock_tracker();
+            tracker.history_end = Some((replayed_entries, next_operation));
+        }
+        std::future::pending::<()>().await;
+        unreachable!("partial replay history-end future must never complete")
+    }
+
+    pub(crate) fn take_history_end(&self) -> Option<(usize, String)> {
+        let mut tracker = self.lock_tracker();
+        tracker.history_end.take()
+    }
+
+    pub(crate) fn first_unconsumed_entry(&self) -> DurableResult<Option<(u64, String)>> {
+        let state = self.lock_state()?;
+        let idx = state.cursor as usize;
+        if idx < state.journal.len() {
+            Ok(Some((state.cursor, state.journal[idx].kind.descriptor())))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn record_new_timer_locked(

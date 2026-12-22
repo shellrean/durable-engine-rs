@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::context::WorkflowContext;
 use crate::error::{DurableError, DurableResult};
+use crate::replayer::{ReplayMode, ReplayOutcome, Replayer, WorkflowHistory};
 use crate::retry::RetryPolicy;
 use crate::storage::Storage;
 use crate::types::{
@@ -414,6 +415,34 @@ impl DurableEngine {
     /// and recovers workflows concurrently.
     pub fn spawn_worker(&self, config: WorkerConfig) -> WorkerHandle {
         spawn_worker_loop(self.clone(), config)
+    }
+
+    /// Build a [`Replayer`] pre-populated with all workflows registered on this engine.
+    pub fn replayer(&self) -> Replayer {
+        Replayer::from_workflows(Arc::clone(&self.workflows))
+    }
+
+    /// Replay a recorded [`WorkflowHistory`] snapshot offline against this engine's registered
+    /// workflows without executing live step closures or writing to storage.
+    pub async fn replay_history(
+        &self,
+        history: &WorkflowHistory,
+        mode: ReplayMode,
+    ) -> DurableResult<ReplayOutcome> {
+        self.replayer().replay(history, mode).await
+    }
+
+    /// Replay a typed [`Workflow`]'s recorded journal offline without executing live step
+    /// closures or writing to storage.
+    pub async fn replay_journal<W: Workflow>(
+        &self,
+        input: &W::Input,
+        journal: Vec<JournalEntry>,
+        mode: ReplayMode,
+    ) -> DurableResult<ReplayOutcome> {
+        self.replayer()
+            .replay_journal::<W>(input, journal, mode)
+            .await
     }
 
     /// Claim and execute at most one runnable workflow on [`DEFAULT_QUEUE`] inline.
