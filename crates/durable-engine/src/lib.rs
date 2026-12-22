@@ -22,10 +22,12 @@ pub use durable_postgres::PostgresStorage;
 
 pub mod prelude {
     pub use durable_core::{
-        DEFAULT_QUEUE, DurableEngine, DurableEngineBuilder, DurableError, DurableResult, EntryKind,
-        InMemoryStorage, JournalEntry, RetryPolicy, StepBuilder, StepError, StepOutcome,
-        StepResult, Storage, SuspendReason, WorkerConfig, WorkerHandle, Workflow, WorkflowContext,
-        WorkflowHandle, WorkflowRecord, WorkflowStatus, async_trait,
+        ClaimedWorkflow, DEFAULT_QUEUE, DurableEngine, DurableEngineBuilder, DurableError,
+        DurableResult, EntryKind, InMemoryStorage, JournalEntry, ListWorkflowsPage,
+        ListWorkflowsQuery, ManualClock, RetryPolicy, SignalValidator, StepBuilder, StepError,
+        StepOutcome, StepResult, Storage, SuspendReason, WorkerConfig, WorkerHandle, Workflow,
+        WorkflowContext, WorkflowHandle, WorkflowRecord, WorkflowStatus, WorkflowSummary,
+        async_trait,
     };
 
     #[cfg(feature = "postgres")]

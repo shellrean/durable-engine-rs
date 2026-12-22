@@ -63,7 +63,11 @@ impl RetryPolicy {
     }
 
     pub fn with_multiplier(mut self, multiplier: f64) -> Self {
-        self.multiplier = multiplier.max(1.0);
+        self.multiplier = if multiplier.is_finite() {
+            multiplier.max(1.0)
+        } else {
+            1.0
+        };
         self
     }
 
@@ -74,12 +78,26 @@ impl RetryPolicy {
 
     /// Compute the sleep duration after `failed_attempt` (1-indexed: 1 = first failure).
     pub fn delay_for_attempt(&self, failed_attempt: u32) -> Duration {
-        if self.initial_delay.is_zero() {
+        /// Safe upper bound (~31 million years) well below `u64::MAX as f64` so
+        /// `Duration::from_secs_f64` can never panic even if `max_delay` is `Duration::MAX`.
+        const MAX_SAFE_SECS: f64 = 1e15;
+
+        if self.initial_delay.is_zero() || self.max_delay.is_zero() {
             return Duration::ZERO;
         }
+        let mult = if self.multiplier.is_finite() && self.multiplier >= 1.0 {
+            self.multiplier
+        } else {
+            1.0
+        };
         let exp = failed_attempt.saturating_sub(1).min(30) as i32;
-        let base_secs = self.initial_delay.as_secs_f64() * self.multiplier.powi(exp);
-        let capped_secs = base_secs.min(self.max_delay.as_secs_f64());
+        let max_secs = self.max_delay.as_secs_f64().min(MAX_SAFE_SECS);
+        let base_secs = self.initial_delay.as_secs_f64().min(MAX_SAFE_SECS) * mult.powi(exp);
+        let capped_secs = if base_secs.is_finite() {
+            base_secs.min(max_secs)
+        } else {
+            max_secs
+        };
 
         let final_secs = if self.jitter && capped_secs > 0.0 {
             let half = capped_secs * 0.5;
@@ -89,6 +107,6 @@ impl RetryPolicy {
             capped_secs
         };
 
-        Duration::from_secs_f64(final_secs.max(0.0))
+        Duration::from_secs_f64(final_secs.clamp(0.0, max_secs))
     }
 }

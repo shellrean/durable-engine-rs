@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::types::WorkflowStatus;
+
 /// Result type used across durable-engine workflow and client APIs.
 pub type DurableResult<T> = Result<T, DurableError>;
 
@@ -84,11 +86,22 @@ pub enum DurableError {
         found: String,
     },
 
-    /// Worker lost its lease (fenced out by expiration or another worker).
+    /// Worker lost its lease (fenced out by expiration, attempt mismatch, or another worker).
     #[error("lease lost for workflow '{workflow_id}' by worker '{worker_id}'")]
     LeaseLost {
         workflow_id: String,
         worker_id: String,
+    },
+
+    /// Attempted to append a journal entry at a sequence number that already exists.
+    #[error("duplicate journal sequence {seq} for workflow '{workflow_id}'")]
+    DuplicateSeq { workflow_id: String, seq: u64 },
+
+    /// Operation is invalid because the workflow has already reached a terminal status.
+    #[error("workflow '{workflow_id}' is already in terminal status '{status}'")]
+    WorkflowTerminal {
+        workflow_id: String,
+        status: WorkflowStatus,
     },
 
     /// Workflow instance was not found in storage.
@@ -129,18 +142,33 @@ pub enum DurableError {
 }
 
 impl DurableError {
-    /// Returns `true` if this error represents an internal runtime interruption
-    /// (lost lease or non-determinism) that must propagate to the runtime rather
-    /// than be treated as a business error.
+    /// Returns `true` if this error represents an internal runtime control-flow interruption
+    /// (lost lease, non-determinism, or duplicate sequence) that must propagate to the runtime
+    /// rather than be treated as a business error.
     pub fn is_control_flow(&self) -> bool {
         matches!(
             self,
-            DurableError::LeaseLost { .. } | DurableError::NonDeterminism { .. }
+            DurableError::LeaseLost { .. }
+                | DurableError::NonDeterminism { .. }
+                | DurableError::DuplicateSeq { .. }
         )
+    }
+
+    /// Returns `true` if this error represents a transient infrastructure error (such as a
+    /// temporary database outage) that should release the lease for retry rather than
+    /// permanently failing the workflow.
+    pub fn is_retryable_infra(&self) -> bool {
+        matches!(self, DurableError::Storage(_))
+    }
+
+    /// Returns `true` if this error is an engine/infrastructure error rather than a workflow
+    /// business error.
+    pub fn is_runtime_error(&self) -> bool {
+        self.is_control_flow() || self.is_retryable_infra()
     }
 
     /// Returns `true` if the error is a business/step failure that a workflow may handle.
     pub fn is_business_error(&self) -> bool {
-        !self.is_control_flow()
+        !self.is_runtime_error()
     }
 }

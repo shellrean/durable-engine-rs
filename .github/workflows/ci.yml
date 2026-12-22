@@ -6,12 +6,16 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
-    name: Format, Clippy, Docs & Tests
+    name: Format, Clippy, Docs, Feature Matrix & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,19 +31,39 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
+      - name: Run Clippy (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (--no-default-features)
+        run: cargo clippy --workspace --no-default-features --all-targets -- -D warnings
+
+      - name: Run Clippy (--all-features)
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
       - name: Check rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
+        run: cargo doc --no-deps --workspace --all-features
 
-      - name: Run unit & integration tests
+      - name: Run unit & integration tests (default features)
         run: cargo test --workspace
 
+      - name: Run tests (--no-default-features)
+        run: cargo test --workspace --no-default-features
+
+      - name: Run tests (--all-features)
+        run: cargo test --workspace --all-features
+
       - name: Smoke test example
-        run: cargo run --example order_fulfillment
+        run: cargo run -p durable-engine --example order_fulfillment
+
+      - name: Verify crate packages include license files
+        run: |
+          for pkg in durable-core durable-postgres durable-engine durable-ui; do
+            files=$(cargo package --list --allow-dirty -p "$pkg")
+            echo "$files" | grep -qx "LICENSE-MIT" || { echo "Missing LICENSE-MIT in $pkg"; exit 1; }
+            echo "$files" | grep -qx "LICENSE-APACHE" || { echo "Missing LICENSE-APACHE in $pkg"; exit 1; }
+          done
 
   postgres:
     name: PostgreSQL Integration & Conformance

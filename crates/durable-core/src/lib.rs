@@ -23,12 +23,12 @@ pub use async_trait::async_trait;
 pub use context::{StepBuilder, WorkflowContext};
 pub use engine::{DurableEngine, DurableEngineBuilder, WorkflowHandle};
 pub use error::{DurableError, DurableResult, StepError, StepResult};
-pub use memory::InMemoryStorage;
+pub use memory::{InMemoryStorage, ManualClock};
 pub use retry::RetryPolicy;
-pub use storage::Storage;
+pub use storage::{SignalValidator, Storage};
 pub use types::{
-    ClaimedWorkflow, DEFAULT_QUEUE, EntryKind, JournalEntry, SignalRecord, StepOutcome,
-    SuspendReason, WorkflowRecord, WorkflowStatus,
+    ClaimedWorkflow, DEFAULT_QUEUE, EntryKind, JournalEntry, ListWorkflowsPage, ListWorkflowsQuery,
+    SignalRecord, StepOutcome, SuspendReason, WorkflowRecord, WorkflowStatus, WorkflowSummary,
 };
 pub use worker::{WorkerConfig, WorkerHandle};
 pub use workflow::Workflow;
