@@ -20,7 +20,7 @@ durable-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 chrono.workspace = true
-durable-core = { path = "../durable-core", features = ["conformance"] }
+durable-core = { workspace = true, features = ["conformance"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
