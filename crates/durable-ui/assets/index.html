@@ -39,12 +39,33 @@
       -webkit-font-smoothing: antialiased;
     }
 
+    /* Optional auth bar (only shown when server responds 401) */
+    .auth-bar {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      background: #eff6ff;
+      border-bottom: 1px solid #bfdbfe;
+      font-size: 12px;
+    }
+    .auth-bar.open { display: flex; }
+    .auth-bar input {
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 12px;
+      width: 260px;
+    }
+
     /* Two-column full-height layout */
     .layout {
       flex: 1;
       min-height: 0;
       display: grid;
-      grid-template-columns: 270px minmax(0, 1fr);
+      grid-template-columns: 290px minmax(0, 1fr);
     }
 
     /* Left list */
@@ -88,8 +109,47 @@
       background: #f3f4f6;
       color: var(--text-primary);
     }
+
+    /* Status summary strip */
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 4px;
+      padding: 4px 10px 6px;
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .sum-card {
+      background: #f9fafb;
+      border: 1px solid var(--border-soft);
+      border-radius: 4px;
+      padding: 3px 5px;
+      text-align: left;
+      cursor: pointer;
+      font-family: inherit;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .sum-card:hover { background: #f3f4f6; border-color: var(--border); }
+    .sum-card.active { background: #eff6ff; border-color: var(--blue); }
+    .sum-label {
+      font-size: 10px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    .sum-val {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
     .side-filters {
-      padding: 4px 10px 8px;
+      padding: 6px 10px 8px;
       border-bottom: 1px solid var(--border);
       display: flex;
       flex-direction: column;
@@ -164,6 +224,36 @@
       text-overflow: ellipsis;
     }
 
+    /* Pagination bar */
+    .pager {
+      padding: 6px 10px;
+      border-top: 1px solid var(--border);
+      background: #fafbfc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+    .pager-btns {
+      display: flex;
+      gap: 4px;
+    }
+    .pager-btns button {
+      height: 22px;
+      padding: 0 7px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--white);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .pager-btns button:hover:not(:disabled) { background: #f3f4f6; }
+    .pager-btns button:disabled { opacity: 0.4; cursor: not-allowed; }
+
     /* Right detail pane */
     .main-pane {
       overflow-y: auto;
@@ -226,13 +316,14 @@
       align-items: flex-start;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 14px;
+      margin-bottom: 10px;
     }
     .detail-heading h1 {
       font-size: 18px;
       font-weight: 600;
       color: var(--text-primary);
       line-height: 1.25;
+      word-break: break-all;
     }
     .detail-subline {
       display: flex;
@@ -244,6 +335,40 @@
       flex-wrap: wrap;
     }
     .detail-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+    /* Runtime / Lease metadata strip */
+    .meta-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 8px;
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      margin-bottom: 12px;
+    }
+    .meta-item {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .meta-key {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-muted);
+    }
+    .meta-val {
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .meta-val.warn { color: var(--amber); font-weight: 600; }
+    .meta-val.err  { color: var(--red); font-weight: 600; }
 
     .err-box {
       background: #fef2f2;
@@ -288,7 +413,7 @@
     }
     .wf-ruler {
       display: grid;
-      grid-template-columns: 240px 1fr 72px;
+      grid-template-columns: 260px 1fr 72px;
       background: #f9fafb;
       border-bottom: 1px solid var(--border);
       font-size: 11.5px;
@@ -312,7 +437,7 @@
 
     .span-row {
       display: grid;
-      grid-template-columns: 240px 1fr 72px;
+      grid-template-columns: 260px 1fr 72px;
       border-bottom: 1px solid var(--border-soft);
       cursor: pointer;
     }
@@ -326,13 +451,19 @@
       border-right: 1px solid var(--border-soft);
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
       overflow: hidden;
     }
     .span-caret {
       font-size: 10px;
       color: var(--text-muted);
       width: 10px;
+      flex-shrink: 0;
+    }
+    .span-seq {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
       flex-shrink: 0;
     }
     .span-label.child {
@@ -438,6 +569,8 @@
       display: flex;
       justify-content: space-between;
       align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
       margin-bottom: 6px;
     }
     .inspector-title {
@@ -448,6 +581,7 @@
     .inspector-meta {
       font-size: 12px;
       color: var(--text-muted);
+      font-family: var(--mono);
     }
     pre.json {
       background: #f9fafb;
@@ -488,12 +622,18 @@
     @media (max-width: 820px) {
       body { overflow: auto; }
       .layout { grid-template-columns: 1fr; }
-      .sidebar { max-height: 40vh; border-right: none; border-bottom: 1px solid var(--border); }
-      .wf-ruler, .span-row { grid-template-columns: 160px 1fr 64px; }
+      .sidebar { max-height: 45vh; border-right: none; border-bottom: 1px solid var(--border); }
+      .wf-ruler, .span-row { grid-template-columns: 170px 1fr 64px; }
     }
   </style>
 </head>
 <body>
+  <form id="authBar" class="auth-bar">
+    <span>Bearer token required:</span>
+    <input id="authInput" type="password" placeholder="Enter auth token" autocomplete="off" />
+    <button type="submit" class="btn btn-primary">Authenticate</button>
+  </form>
+
   <div class="layout">
     <aside class="sidebar">
       <div class="side-head">
@@ -507,6 +647,7 @@
           <button id="refreshBtn" type="button" title="Refresh">&#x21bb;</button>
         </div>
       </div>
+      <div id="summaryGrid" class="summary-grid"></div>
       <div class="side-filters">
         <input id="searchInput" type="search" placeholder="Search..." />
         <div class="side-select-row">
@@ -523,6 +664,13 @@
         </div>
       </div>
       <div id="wfList" class="wf-list"><div class="empty">Loading...</div></div>
+      <div class="pager">
+        <span id="pagerInfo">0 workflows</span>
+        <div class="pager-btns">
+          <button id="prevPageBtn" type="button" disabled>Prev</button>
+          <button id="nextPageBtn" type="button" disabled>Next</button>
+        </div>
+      </div>
     </aside>
 
     <main class="main-pane">
@@ -539,6 +687,8 @@
             <button id="cancelBtn" class="btn btn-danger" type="button">Cancel</button>
           </div>
         </div>
+
+        <div id="dMeta" class="meta-strip"></div>
 
         <form id="signalBar" class="signal-bar">
           <input id="sigName" class="sig-name" type="text" placeholder="Signal name" required />
@@ -573,11 +723,20 @@
       status: 'all',
       queue: 'all',
       q: '',
+      limit: 50,
+      offset: 0,
+      total: 0,
+      hasMore: false,
+      summary: null,
       workflows: [],
       selectedId: null,
       selectedSpanIdx: -1,
       detail: null,
       timer: null,
+      refreshing: false,
+      detailAbort: null,
+      detailReqSeq: 0,
+      authToken: sessionStorage.getItem('durable_ui_token') || '',
     };
 
     function esc(v) {
@@ -585,7 +744,8 @@
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function cap(s) {
@@ -593,7 +753,7 @@
     }
 
     function fmtDur(ms) {
-      if (ms < 0) ms = 0;
+      if (!Number.isFinite(ms) || ms < 0) ms = 0;
       if (ms < 1) return '<1 ms';
       if (ms < 1000) return `${Math.round(ms)} ms`;
       const s = ms / 1000;
@@ -605,7 +765,16 @@
 
     function fmtTime(iso) {
       if (!iso) return '—';
-      return new Date(iso).toLocaleTimeString([], { hour12: false });
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.toLocaleTimeString([], { hour12: false });
+    }
+
+    function fmtDateTime(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, 'Z');
     }
 
     function wfDurationMs(wf) {
@@ -635,6 +804,25 @@
       return raw.startsWith('signal_timeout:') ? raw.slice('signal_timeout:'.length) : raw;
     }
 
+    function readHashWorkflowId() {
+      const raw = window.location.hash || '';
+      const m = raw.match(/^#workflow=(.+)$/);
+      if (!m) return null;
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return null;
+      }
+    }
+
+    function setHashWorkflowId(id) {
+      const target = id ? `#workflow=${encodeURIComponent(id)}` : '';
+      if (window.location.hash !== target) {
+        const url = window.location.pathname + window.location.search + target;
+        window.history.replaceState(null, '', url);
+      }
+    }
+
     function toast(msg, err = false) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -644,22 +832,85 @@
     }
 
     async function api(path, opts = {}) {
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-Durable-UI': '1',
+        ...(opts.headers || {}),
+      };
+      if (state.authToken) {
+        headers['Authorization'] = `Bearer ${state.authToken}`;
+      }
       const res = await fetch(BASE + path, {
-        headers: { 'Content-Type': 'application/json' },
         ...opts,
+        headers,
       });
+      if (res.status === 401) {
+        document.getElementById('authBar').classList.add('open');
+      }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
       return data;
+    }
+
+    function renderSummary(summary) {
+      state.summary = summary;
+      const el = document.getElementById('summaryGrid');
+      const items = [
+        { key: 'all', label: 'Total', val: summary.total, color: '#334155' },
+        { key: 'running', label: 'Running', val: summary.running, color: 'var(--blue)' },
+        { key: 'suspended', label: 'Waiting', val: summary.suspended, color: 'var(--amber)' },
+        { key: 'failed', label: 'Failed', val: summary.failed, color: 'var(--red)' },
+        { key: 'pending', label: 'Pending', val: summary.pending, color: 'var(--gray)' },
+        { key: 'completed', label: 'Done', val: summary.completed, color: 'var(--green)' },
+        { key: 'cancelled', label: 'Cancel', val: summary.cancelled, color: 'var(--gray)' },
+      ];
+      el.innerHTML = items.map(it => {
+        const active = state.status === it.key ? 'active' : '';
+        return `
+          <button type="button" class="sum-card ${active}" data-status="${esc(it.key)}" title="Filter: ${esc(it.label)}">
+            <span class="sum-label"><span class="dot" style="background:${it.color}"></span>${esc(it.label)}</span>
+            <span class="sum-val">${esc(it.val ?? 0)}</span>
+          </button>
+        `;
+      }).join('');
+
+      el.querySelectorAll('.sum-card').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.status = btn.dataset.status;
+          state.offset = 0;
+          document.getElementById('statusSel').value = state.status;
+          refresh();
+        });
+      });
     }
 
     function updateQueueOptions(queues) {
       const qSel = document.getElementById('queueSel');
+      const list = queues || [];
       const opts = ['<option value="all">All queues</option>']
-        .concat((queues || []).map(q => `<option value="${esc(q)}">${esc(q)}</option>`));
+        .concat(list.map(q => `<option value="${esc(q)}">${esc(q)}</option>`));
       qSel.innerHTML = opts.join('');
-      qSel.value = queues.includes(state.queue) ? state.queue : 'all';
+      qSel.value = list.includes(state.queue) ? state.queue : 'all';
       state.queue = qSel.value;
+    }
+
+    function renderPager() {
+      const info = document.getElementById('pagerInfo');
+      const prev = document.getElementById('prevPageBtn');
+      const next = document.getElementById('nextPageBtn');
+      if (state.total === 0) {
+        info.textContent = '0 workflows';
+      } else {
+        const start = state.offset + 1;
+        const end = state.offset + state.workflows.length;
+        info.textContent = `${start}–${end} of ${state.total}`;
+      }
+      prev.disabled = state.offset <= 0;
+      next.disabled = !state.hasMore;
     }
 
     function renderList(list) {
@@ -667,6 +918,7 @@
       const el = document.getElementById('wfList');
       if (!list.length) {
         el.innerHTML = '<div class="empty">No workflows</div>';
+        renderPager();
         return;
       }
 
@@ -682,7 +934,7 @@
               </div>
               <span class="wf-item-dur">${esc(fmtDur(dur))}</span>
             </div>
-            <div class="wf-item-type">${esc(wf.workflow_type)}</div>
+            <div class="wf-item-type">${esc(wf.workflow_type)} · ${esc(wf.queue)}</div>
           </div>
         `;
       }).join('');
@@ -690,19 +942,29 @@
       el.querySelectorAll('.wf-item').forEach(row => {
         row.addEventListener('click', () => selectWorkflow(row.dataset.id));
       });
+      renderPager();
     }
 
     function buildSpans(record, journal) {
       const t0 = new Date(record.created_at).getTime();
-      const totalMs = wfDurationMs(record);
+      let totalMs = wfDurationMs(record);
       const spans = [];
 
-      const rootData = { input: record.input };
+      const rootData = {
+        id: record.id,
+        workflow_type: record.workflow_type,
+        queue: record.queue,
+        status: record.status,
+        attempt: record.attempt,
+        consecutive_failures: record.consecutive_failures ?? 0,
+        input: record.input,
+      };
       if (record.output !== null && record.output !== undefined) rootData.output = record.output;
       if (record.error) rootData.error = record.error;
 
       spans.push({
         idx: -1,
+        seq: null,
         isRoot: true,
         kind: 'Workflow',
         colorClass: 'c-root',
@@ -710,20 +972,22 @@
         name: record.workflow_type,
         startMs: 0,
         durMs: totalMs,
+        createdAt: record.created_at,
         waiting: false,
         data: rootData,
       });
 
       let prevMs = 0;
       journal.forEach((entry, i) => {
-        const endMs = Math.max(prevMs, new Date(entry.created_at).getTime() - t0);
-        const durMs = Math.max(0, endMs - prevMs);
+        const entryMs = Math.max(0, new Date(entry.created_at).getTime() - t0);
         const k = entry.kind || {};
 
         let kind = 'Entry';
         let colorClass = 'c-side';
         let dotColor = 'var(--purple)';
         let data = k;
+        let startMs = prevMs;
+        let endMs = Math.max(prevMs, entryMs);
 
         if (k.kind === 'step') {
           const ok = k.outcome && k.outcome.status === 'ok';
@@ -735,7 +999,28 @@
           kind = 'Timer';
           colorClass = 'c-timer';
           dotColor = 'var(--amber)';
-          data = { fire_at: k.fire_at };
+          data = { fire_at: k.fire_at, scheduled_at: entry.created_at };
+          // Timer entries are journaled when scheduled; attribute sleep interval to the timer
+          // (up to fire_at or the next entry) so the following step does not absorb the sleep.
+          startMs = Math.max(prevMs, entryMs);
+          const fireMs = k.fire_at ? Math.max(startMs, new Date(k.fire_at).getTime() - t0) : startMs;
+          const nextEntry = journal[i + 1];
+          const nextKind = nextEntry && nextEntry.kind ? nextEntry.kind.kind : null;
+          const isSignalDeadline = typeof k.name === 'string' && k.name.startsWith('signal_timeout:');
+          const isActiveWait = i === journal.length - 1 && record.status === 'suspended';
+
+          if (isActiveWait) {
+            // Active wait is shown as the striped Waiting span right below.
+            endMs = startMs;
+          } else if (isSignalDeadline && nextKind === 'signal') {
+            // Signal arrived before deadline; let the Signal span represent the wait.
+            endMs = startMs;
+          } else if (nextEntry) {
+            const nextMs = Math.max(startMs, new Date(nextEntry.created_at).getTime() - t0);
+            endMs = Math.max(startMs, Math.min(fireMs, nextMs));
+          } else {
+            endMs = Math.max(startMs, Math.min(fireMs, totalMs));
+          }
         } else if (k.kind === 'signal') {
           kind = 'Signal';
           colorClass = 'c-signal';
@@ -746,6 +1031,8 @@
           colorClass = 'c-timeout';
           dotColor = 'var(--red)';
           data = { timed_out: true };
+          startMs = Math.max(prevMs, entryMs);
+          endMs = startMs;
         } else if (k.kind === 'side_effect') {
           kind = 'Side effect';
           colorClass = 'c-side';
@@ -753,34 +1040,43 @@
           data = k.value;
         }
 
+        const durMs = Math.max(0, endMs - startMs);
+        totalMs = Math.max(totalMs, endMs, 1);
+
         spans.push({
           idx: i,
+          seq: entry.seq,
           isRoot: false,
           kind,
           colorClass,
           dotColor,
           name: cleanName(k.name),
-          startMs: prevMs,
+          startMs,
           durMs,
+          createdAt: entry.created_at,
           waiting: false,
           data,
         });
-        prevMs = endMs;
+        prevMs = Math.max(prevMs, endMs);
       });
 
       if (record.status === 'suspended') {
         const waitName = record.waiting_signal
           ? `waiting: ${record.waiting_signal}`
           : 'waiting: timer';
+        const waitStart = prevMs;
+        const waitDur = Math.max(0, totalMs - waitStart);
         spans.push({
           idx: journal.length,
+          seq: null,
           isRoot: false,
           kind: 'Waiting',
           colorClass: 'c-timer',
           dotColor: 'var(--amber)',
           name: waitName,
-          startMs: prevMs,
-          durMs: Math.max(0, totalMs - prevMs),
+          startMs: waitStart,
+          durMs: waitDur,
+          createdAt: record.updated_at,
           waiting: true,
           data: {
             ...(record.waiting_signal ? { waiting_signal: record.waiting_signal } : {}),
@@ -789,6 +1085,7 @@
         });
       }
 
+      spans[0].durMs = totalMs;
       return { spans, totalMs };
     }
 
@@ -815,9 +1112,38 @@
         <span>·</span>
         <span>${esc(record.queue)}</span>
         <span>·</span>
-        <span>${esc(fmtTime(record.created_at))}</span>
+        <span title="${esc(record.created_at)}">Created ${esc(fmtDateTime(record.created_at))}</span>
       `;
       document.getElementById('cancelBtn').disabled = terminal;
+      document.getElementById('toggleSignalBtn').disabled = terminal;
+      if (terminal) {
+        document.getElementById('signalBar').classList.remove('open');
+      }
+
+      const fails = record.consecutive_failures ?? 0;
+      const failCls = fails >= 3 ? 'err' : fails > 0 ? 'warn' : '';
+      document.getElementById('dMeta').innerHTML = `
+        <div class="meta-item">
+          <span class="meta-key">Attempt</span>
+          <span class="meta-val">#${esc(record.attempt)}</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-key">Consec. Failures</span>
+          <span class="meta-val ${failCls}">${esc(fails)}</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-key">Lease Owner</span>
+          <span class="meta-val" title="${esc(record.lease_owner || '—')}">${esc(record.lease_owner || '—')}</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-key">Lease Expires</span>
+          <span class="meta-val" title="${esc(record.lease_expires_at || '—')}">${esc(fmtDateTime(record.lease_expires_at))}</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-key">Updated At</span>
+          <span class="meta-val" title="${esc(record.updated_at)}">${esc(fmtDateTime(record.updated_at))}</span>
+        </div>
+      `;
 
       document.getElementById('dError').innerHTML = record.error
         ? `<div class="err-box">${esc(record.error)}</div>`
@@ -846,12 +1172,19 @@
         const prefix = sp.isRoot
           ? '<span class="span-caret">&#9662;</span>'
           : `<span class="dot" style="background:${sp.dotColor}"></span>`;
+        const seqBadge = sp.seq !== null && sp.seq !== undefined
+          ? `<span class="span-seq">#${esc(sp.seq)}</span>`
+          : '';
+        const title = sp.seq !== null && sp.seq !== undefined
+          ? `#${sp.seq} ${sp.name} (${fmtDateTime(sp.createdAt)})`
+          : sp.name;
 
         return `
           <div class="${rowCls}" data-idx="${sp.idx}">
             <div class="${labelCls}">
               ${prefix}
-              <span class="span-name" title="${esc(sp.name)}">${esc(sp.name)}</span>
+              ${seqBadge}
+              <span class="span-name" title="${esc(title)}">${esc(sp.name)}</span>
             </div>
             <div class="span-timeline">
               <div class="bar-wrap">
@@ -871,10 +1204,12 @@
       });
 
       const current = spans.find(s => s.idx === state.selectedSpanIdx) || spans[0];
+      const seqLabel = current.seq !== null && current.seq !== undefined ? `seq #${current.seq} · ` : '';
+      const timeLabel = current.createdAt ? ` · ${fmtDateTime(current.createdAt)}` : '';
       document.getElementById('inspector').innerHTML = `
         <div class="inspector-head">
           <span class="inspector-title">${esc(current.name)}</span>
-          <span class="inspector-meta">${esc(current.kind)} · ${esc(fmtDur(current.durMs))}</span>
+          <span class="inspector-meta">${esc(seqLabel)}${esc(current.kind)} · ${esc(fmtDur(current.durMs))}${esc(timeLabel)}</span>
         </div>
         <pre class="json">${esc(JSON.stringify(current.data, null, 2))}</pre>
       `;
@@ -883,47 +1218,98 @@
     async function selectWorkflow(id) {
       const changed = state.selectedId !== id;
       state.selectedId = id;
+      setHashWorkflowId(id);
       if (changed) {
         state.selectedSpanIdx = -1;
         document.getElementById('signalBar').classList.remove('open');
       }
-      state.detail = await api(`api/workflows/${encodeURIComponent(id)}`);
-      if (changed && state.detail.record.waiting_signal) {
-        document.getElementById('sigName').value = state.detail.record.waiting_signal;
-      } else if (changed) {
-        document.getElementById('sigName').value = '';
+
+      if (state.detailAbort) {
+        state.detailAbort.abort();
       }
+      const ctrl = new AbortController();
+      state.detailAbort = ctrl;
+      const reqSeq = ++state.detailReqSeq;
+
       renderList(state.workflows);
-      renderDetail();
+
+      try {
+        const detail = await api(`api/workflows/${encodeURIComponent(id)}`, {
+          signal: ctrl.signal,
+        });
+        if (reqSeq !== state.detailReqSeq) return;
+        state.detail = detail;
+        if (changed && detail.record.waiting_signal) {
+          document.getElementById('sigName').value = detail.record.waiting_signal;
+        } else if (changed) {
+          document.getElementById('sigName').value = '';
+        }
+        renderDetail();
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        if (reqSeq !== state.detailReqSeq) return;
+        if (err.status === 404) {
+          state.selectedId = null;
+          state.detail = null;
+          setHashWorkflowId(null);
+          renderList(state.workflows);
+          renderDetail();
+        }
+        toast(err.message, true);
+      }
     }
 
     async function refresh() {
+      if (state.refreshing) return;
+      state.refreshing = true;
       try {
         const summary = await api('api/summary');
+        renderSummary(summary);
         updateQueueOptions(summary.queues || []);
 
         const p = new URLSearchParams();
         if (state.status !== 'all') p.set('status', state.status);
         if (state.queue !== 'all') p.set('queue', state.queue);
         if (state.q) p.set('q', state.q);
-        const list = await api(`api/workflows?${p.toString()}`);
+        p.set('limit', String(state.limit));
+        p.set('offset', String(state.offset));
+
+        const page = await api(`api/workflows?${p.toString()}`);
+        const list = page.workflows || [];
+        state.total = page.total ?? list.length;
+        state.hasMore = Boolean(page.has_more);
 
         if (!state.selectedId && list.length) {
           state.selectedId = list[0].id;
+          setHashWorkflowId(state.selectedId);
         }
         renderList(list);
 
         if (state.selectedId) {
+          const selectedAtStart = state.selectedId;
+          const reqSeq = ++state.detailReqSeq;
           try {
-            state.detail = await api(`api/workflows/${encodeURIComponent(state.selectedId)}`);
-          } catch {
-            state.selectedId = null;
-            state.detail = null;
+            const detail = await api(`api/workflows/${encodeURIComponent(selectedAtStart)}`);
+            if (reqSeq === state.detailReqSeq && state.selectedId === selectedAtStart) {
+              state.detail = detail;
+            }
+          } catch (err) {
+            if (reqSeq === state.detailReqSeq && state.selectedId === selectedAtStart) {
+              if (err.status === 404) {
+                state.selectedId = null;
+                state.detail = null;
+                setHashWorkflowId(null);
+              } else {
+                toast(err.message, true);
+              }
+            }
           }
         }
         renderDetail();
       } catch (err) {
         toast(err.message, true);
+      } finally {
+        state.refreshing = false;
       }
     }
 
@@ -933,6 +1319,18 @@
       if (ms > 0) state.timer = setInterval(refresh, ms);
     }
 
+    document.getElementById('authBar').addEventListener('submit', (e) => {
+      e.preventDefault();
+      state.authToken = document.getElementById('authInput').value.trim();
+      if (state.authToken) {
+        sessionStorage.setItem('durable_ui_token', state.authToken);
+      } else {
+        sessionStorage.removeItem('durable_ui_token');
+      }
+      document.getElementById('authBar').classList.remove('open');
+      refresh();
+    });
+
     document.getElementById('refreshBtn').addEventListener('click', refresh);
     document.getElementById('refreshSel').addEventListener('change', setTimer);
 
@@ -941,16 +1339,30 @@
       clearTimeout(searchDebounce);
       searchDebounce = setTimeout(() => {
         state.q = e.target.value.trim();
+        state.offset = 0;
         refresh();
       }, 150);
     });
     document.getElementById('queueSel').addEventListener('change', (e) => {
       state.queue = e.target.value;
+      state.offset = 0;
       refresh();
     });
     document.getElementById('statusSel').addEventListener('change', (e) => {
       state.status = e.target.value;
+      state.offset = 0;
       refresh();
+    });
+
+    document.getElementById('prevPageBtn').addEventListener('click', () => {
+      state.offset = Math.max(0, state.offset - state.limit);
+      refresh();
+    });
+    document.getElementById('nextPageBtn').addEventListener('click', () => {
+      if (state.hasMore) {
+        state.offset += state.limit;
+        refresh();
+      }
     });
 
     document.getElementById('toggleSignalBtn').addEventListener('click', () => {
@@ -966,6 +1378,7 @@
 
     document.getElementById('signalBar').addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (!state.selectedId) return;
       const name = document.getElementById('sigName').value.trim();
       const raw = document.getElementById('sigJson').value.trim();
       let payload;
@@ -992,14 +1405,29 @@
       if (!state.selectedId) return;
       if (!confirm(`Cancel workflow ${state.selectedId}?`)) return;
       try {
-        await api(`api/workflows/${encodeURIComponent(state.selectedId)}/cancel`, { method: 'POST' });
-        toast(`Cancelled ${state.selectedId}`);
+        const resp = await api(`api/workflows/${encodeURIComponent(state.selectedId)}/cancel`, {
+          method: 'POST',
+          body: '{}',
+        });
+        if (resp.cancelled) {
+          toast(`Cancelled ${state.selectedId}`);
+        } else {
+          toast(`Workflow ${state.selectedId} was already in a terminal state`);
+        }
         await refresh();
       } catch (err) {
         toast(err.message, true);
       }
     });
 
+    window.addEventListener('hashchange', () => {
+      const id = readHashWorkflowId();
+      if (id && id !== state.selectedId) {
+        selectWorkflow(id);
+      }
+    });
+
+    state.selectedId = readHashWorkflowId();
     refresh();
     setTimer();
   </script>

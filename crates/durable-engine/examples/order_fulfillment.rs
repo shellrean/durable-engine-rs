@@ -79,28 +79,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter("info,durable_core=debug")
         .init();
 
-    // Uses PostgreSQL when DATABASE_URL is set, otherwise falls back to InMemoryStorage
-    // so you can run `cargo run --example order_fulfillment` with zero setup.
-    let engine = if let Ok(db_url) = std::env::var("DATABASE_URL") {
-        let storage = PostgresStorage::connect(&db_url).await?;
-        storage.migrate().await?;
-        DurableEngine::builder(storage)
-            .register(OrderFulfillmentWorkflow)
-            .build()
-    } else {
-        println!("DATABASE_URL not set — running example with InMemoryStorage.\n");
-        DurableEngine::builder(InMemoryStorage::new())
-            .register(OrderFulfillmentWorkflow)
-            .build()
-    };
+    // Uses PostgreSQL when DATABASE_URL is set and the `postgres` feature is enabled,
+    // otherwise falls back to InMemoryStorage so you can run
+    // `cargo run -p durable-engine --example order_fulfillment` with zero setup.
+    let engine = build_engine().await?;
 
     let worker = engine.spawn_worker(WorkerConfig::default());
 
+    let workflow_id = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("ORDER_WORKFLOW_ID").ok())
+        .unwrap_or_else(|| {
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            format!("ord-{suffix}")
+        });
+
     let handle = engine
         .start_with_id::<OrderFulfillmentWorkflow>(
-            "ord-1001",
+            workflow_id.clone(),
             OrderRequest {
-                order_id: "ord-1001".into(),
+                order_id: workflow_id,
                 item: "Mechanical Keyboard".into(),
                 amount_cents: 150_000,
             },
@@ -130,4 +128,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     worker.shutdown().await;
     Ok(())
+}
+
+async fn build_engine() -> Result<DurableEngine, Box<dyn std::error::Error>> {
+    #[cfg(feature = "postgres")]
+    if let Ok(db_url) = std::env::var("DATABASE_URL") {
+        let storage = PostgresStorage::connect(&db_url).await?;
+        storage.migrate().await?;
+        return Ok(DurableEngine::builder(storage)
+            .register(OrderFulfillmentWorkflow)
+            .build());
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    if std::env::var("DATABASE_URL").is_ok() {
+        println!(
+            "Built without the `postgres` feature — ignoring DATABASE_URL and using InMemoryStorage.\n"
+        );
+    }
+
+    println!("Running example with InMemoryStorage.\n");
+    Ok(DurableEngine::builder(InMemoryStorage::new())
+        .register(OrderFulfillmentWorkflow)
+        .build())
 }

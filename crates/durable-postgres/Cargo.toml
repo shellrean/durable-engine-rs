@@ -2,6 +2,7 @@
 name = "durable-postgres"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -13,7 +14,5 @@ description = "PostgreSQL ACID persistence backend for durable-engine"
 async-trait.workspace = true
 chrono.workspace = true
 durable-core.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
-tracing.workspace = true

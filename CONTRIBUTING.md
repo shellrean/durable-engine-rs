@@ -18,14 +18,25 @@ This project follows the [Rust Code of Conduct](https://www.rust-lang.org/polici
 1. Fork the repository and create a branch from `main`.
 2. Keep changes focused on a single topic. If you are refactoring and adding a feature, prefer separate commits or pull requests.
 3. Read [ARCHITECTURE.md](ARCHITECTURE.md) before modifying replay, leasing, or storage transactions.
-4. Add tests for new behavior and bug fixes in `crates/durable-engine/tests/integration.rs` (or unit tests in the relevant crate).
-5. Run the local test and lint suite before pushing:
+4. Add tests for new behavior and bug fixes in `crates/durable-core/tests/`, `crates/durable-engine/tests/integration.rs`, or `crates/durable-ui/tests/api.rs`.
+5. Run the local test, feature-matrix, and lint suite before pushing:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+cargo clippy --workspace --no-default-features --all-targets -- -D warnings
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
 cargo test --workspace
+cargo test --workspace --no-default-features
+cargo test --workspace --all-features
+```
+
+### Testing `durable-ui`
+
+```bash
+cargo test -p durable-ui
+cargo test -p durable-ui --no-default-features
 ```
 
 ### Testing PostgreSQL Changes
@@ -42,8 +53,8 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/durable \
 If you are building a new `Storage` implementation (either as a workspace crate or an external crate):
 
 * Implement `durable_core::Storage` and use `crates/durable-core/src/memory.rs` and `crates/durable-postgres/src/lib.rs` as references.
-* Enable `durable-core = { features = ["conformance"] }` in `[dev-dependencies]` and run `durable_core::conformance::run_all(&storage).await` in your test suite to verify queue isolation, lease fencing, journal uniqueness, atomic signal consumption, and anti-lost-wakeup invariants.
+* Enable `durable-core = { features = ["conformance"] }` in `[dev-dependencies]` and run `durable_core::conformance::run_all(&storage).await` in your test suite to verify queue isolation, monotonic `attempt` & expired-lease fencing, journal uniqueness, atomic validated signal consumption, terminal-workflow signal rejection, pagination/summary, anti-lost-wakeup, and concurrent claim mutual exclusion invariants.
 
 ## Licensing
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in `durable-engine` by you, as defined in the Apache-2.0 license, shall be dual licensed under MIT and Apache-2.0, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed under MIT and Apache-2.0, without any additional terms or conditions.

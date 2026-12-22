@@ -1,12 +1,65 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use durable_engine::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+async fn wait_for_status(
+    engine: &DurableEngine,
+    workflow_id: &str,
+    expected: WorkflowStatus,
+    timeout: Duration,
+) -> WorkflowRecord {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(rec) = engine.get_workflow(workflow_id).await.unwrap()
+            && rec.status == expected
+        {
+            return rec;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for workflow '{workflow_id}' to reach status {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_for_journal_len(
+    engine: &DurableEngine,
+    workflow_id: &str,
+    min_len: usize,
+    timeout: Duration,
+) -> Vec<JournalEntry> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let journal = engine.get_journal(workflow_id).await.unwrap();
+        if journal.len() >= min_len {
+            return journal;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for workflow '{workflow_id}' journal len >= {min_len}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_for_flag(flag: &AtomicBool, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !flag.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for atomic flag"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Approval {
@@ -229,8 +282,13 @@ async fn signals_suspended_and_prebuffered_fifo() {
     let worker =
         engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let rec = engine.get_workflow(&id_suspend).await.unwrap().unwrap();
+    let rec = wait_for_status(
+        &engine,
+        &id_suspend,
+        WorkflowStatus::Suspended,
+        Duration::from_secs(2),
+    )
+    .await;
     assert_eq!(rec.status, WorkflowStatus::Suspended);
     assert_eq!(rec.waiting_signal.as_deref(), Some("approval"));
 
@@ -360,7 +418,9 @@ async fn crash_recovery_after_lease_expiration_skips_committed_steps() {
             .with_poll_interval(Duration::from_millis(10)),
     );
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wait deterministically until step-1 is committed and step-2 has stalled, then abort w1.
+    wait_for_journal_len(&engine, &id, 1, Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(140)).await;
     w1.abort();
 
     // Worker 2 reclaims expired lease, replays step-1 from journal (does NOT re-run!), completes step-2.
@@ -500,20 +560,23 @@ async fn detects_non_determinism_on_replay() {
     let storage = InMemoryStorage::new();
     let wf_id = "nondet-1".to_string();
 
-    let mut rec = WorkflowRecord::new(
+    let rec = WorkflowRecord::new(
         wf_id.clone(),
         "diverged".into(),
         serde_json::json!(null),
         Utc::now(),
     );
-    rec.status = WorkflowStatus::Running;
-    rec.lease_owner = Some("seed-worker".into());
-    rec.lease_expires_at = Some(Utc::now() + chrono::Duration::seconds(30));
     storage.create_workflow(rec).await.unwrap();
+    let claimed = storage
+        .claim_next_workflow("seed-worker", DEFAULT_QUEUE, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
     storage
         .append_journal(
             &wf_id,
             "seed-worker",
+            claimed.record.attempt,
             JournalEntry {
                 workflow_id: wf_id.clone(),
                 seq: 0,
@@ -521,7 +584,7 @@ async fn detects_non_determinism_on_replay() {
                     name: "step-a".into(),
                     outcome: StepOutcome::Ok(serde_json::json!("ok")),
                 },
-                created_at: Utc::now(),
+                created_at: claimed.claimed_at,
             },
         )
         .await
@@ -530,10 +593,10 @@ async fn detects_non_determinism_on_replay() {
         .suspend_workflow(
             &wf_id,
             "seed-worker",
+            claimed.record.attempt,
             SuspendReason::Timer {
-                wake_at: Utc::now() - chrono::Duration::seconds(1),
+                wake_at: claimed.claimed_at - chrono::Duration::seconds(1),
             },
-            Utc::now(),
         )
         .await
         .unwrap();
@@ -613,8 +676,13 @@ async fn wait_signal_timeout_receives_signal_before_deadline() {
     let worker =
         engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let rec = engine.get_workflow(&id).await.unwrap().unwrap();
+    let rec = wait_for_status(
+        &engine,
+        &id,
+        WorkflowStatus::Suspended,
+        Duration::from_secs(2),
+    )
+    .await;
     assert_eq!(rec.status, WorkflowStatus::Suspended);
     assert_eq!(rec.waiting_signal.as_deref(), Some("approval"));
     assert!(rec.wake_at.is_some());
@@ -672,8 +740,9 @@ async fn wait_signal_timeout_expires_and_replays_deterministically_even_if_late_
     let worker =
         engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
 
-    // Wait until timeout fires and workflow enters post-timeout-pause, then deliver a LATE signal.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Deterministically wait until Timeout entry is recorded and workflow enters post-timeout-pause
+    // (journal has [Timer(signal_timeout), Timeout, Timer(post-timeout-pause)] = 3 entries).
+    wait_for_journal_len(&engine, &id, 3, Duration::from_secs(3)).await;
     engine
         .send_signal(
             &id,
@@ -745,6 +814,7 @@ async fn poll_pending_suspension_cannot_be_swallowed_by_ignoring_result() {
 
 /// Runs end-to-end against a real PostgreSQL instance when `DATABASE_URL` is configured:
 /// `DATABASE_URL=postgres://user:pass@localhost/db cargo test -- --ignored`
+#[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires a running PostgreSQL instance via DATABASE_URL"]
 async fn postgres_end_to_end_and_conformance() {
@@ -866,4 +936,733 @@ async fn task_queue_isolates_workers_sharing_same_storage() {
 
     worker_a.shutdown().await;
     worker_b.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Extended End-to-End Correctness & Resilience Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cancel_mid_step_aborts_running_worker_and_fences_writes() {
+    let storage = InMemoryStorage::new();
+    let step_started = Arc::new(AtomicBool::new(false));
+    let step_completed = Arc::new(AtomicBool::new(false));
+    let step2_ran = Arc::new(AtomicBool::new(false));
+
+    let s = Arc::clone(&step_started);
+    let c = Arc::clone(&step_completed);
+    let s2 = Arc::clone(&step2_ran);
+
+    let engine = DurableEngine::builder(storage.clone())
+        .register_fn("cancel-mid-step", move |ctx: WorkflowContext, _: ()| {
+            let s = Arc::clone(&s);
+            let c = Arc::clone(&c);
+            let s2 = Arc::clone(&s2);
+            async move {
+                ctx.step("slow-step", || {
+                    let s = Arc::clone(&s);
+                    let c = Arc::clone(&c);
+                    async move {
+                        s.store(true, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        c.store(true, Ordering::SeqCst);
+                        Ok("finished".to_string())
+                    }
+                })
+                .no_retry()
+                .await?;
+
+                ctx.step("after-cancel", || {
+                    let s2 = Arc::clone(&s2);
+                    async move {
+                        s2.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                })
+                .no_retry()
+                .await?;
+                Ok(())
+            }
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("cancel-mid-step", ()).await.unwrap();
+    let worker = engine.spawn_worker(
+        WorkerConfig::default()
+            .with_lease_duration(Duration::from_secs(5))
+            .with_heartbeat_interval(Duration::from_millis(25))
+            .with_poll_interval(Duration::from_millis(10)),
+    );
+
+    wait_for_flag(&step_started, Duration::from_secs(2)).await;
+
+    // Cancel while the workflow is actively Running inside slow-step.
+    assert!(engine.cancel_workflow(&wf_id).await.unwrap());
+
+    // Heartbeat sees lease loss within ~25ms and aborts local execution well before 400ms.
+    let err = engine
+        .wait_for_result::<()>(&wf_id, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DurableError::WorkflowCancelled(_)));
+
+    worker.shutdown().await;
+    assert!(
+        !step_completed.load(Ordering::SeqCst),
+        "slow-step should be aborted by heartbeat lease loss upon cancellation"
+    );
+    assert!(!step2_ran.load(Ordering::SeqCst));
+    assert!(engine.get_journal(&wf_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn live_zombie_worker_and_aba_same_worker_reclaim_fenced_by_attempt() {
+    let storage = InMemoryStorage::new();
+    let attempt_num = Arc::new(AtomicUsize::new(0));
+    let zombie_entered = Arc::new(AtomicBool::new(false));
+    let release_zombie = Arc::new(tokio::sync::Notify::new());
+
+    let an = Arc::clone(&attempt_num);
+    let ze = Arc::clone(&zombie_entered);
+    let rz = Arc::clone(&release_zombie);
+
+    let engine = DurableEngine::builder(storage.clone())
+        .register_fn("aba-wf", move |ctx: WorkflowContext, _: ()| {
+            let an = Arc::clone(&an);
+            let ze = Arc::clone(&ze);
+            let rz = Arc::clone(&rz);
+            async move {
+                let run = an.fetch_add(1, Ordering::SeqCst) + 1;
+                let out = ctx
+                    .step("work", || {
+                        let ze = Arc::clone(&ze);
+                        let rz = Arc::clone(&rz);
+                        async move {
+                            if run == 1 {
+                                ze.store(true, Ordering::SeqCst);
+                                rz.notified().await;
+                                Ok("from-zombie".to_string())
+                            } else {
+                                Ok("from-fresh-attempt".to_string())
+                            }
+                        }
+                    })
+                    .no_retry()
+                    .await?;
+                Ok(out)
+            }
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("aba-wf", ()).await.unwrap();
+
+    // Zombie worker claims attempt 1 with a short lease and stalls before heartbeat.
+    let zombie_engine = engine.clone();
+    let zombie_task = tokio::spawn(async move {
+        zombie_engine
+            .run_once(
+                "shared-worker-id",
+                Duration::from_millis(80),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+    });
+
+    wait_for_flag(&zombie_entered, Duration::from_secs(2)).await;
+    // Wait for attempt 1 lease to expire, then SAME worker_id reclaims attempt 2 (ABA).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let ran = engine
+        .run_once(
+            "shared-worker-id",
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert!(ran);
+
+    // Unblock zombie after attempt 2 already completed.
+    release_zombie.notify_one();
+    let _ = zombie_task.await;
+
+    let res: String = engine
+        .wait_for_result(&wf_id, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(res, "from-fresh-attempt");
+}
+
+#[derive(Clone)]
+struct FailingStorageWrapper {
+    inner: InMemoryStorage,
+    fail_renew: Arc<AtomicBool>,
+    fail_append_once: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Storage for FailingStorageWrapper {
+    async fn server_now(&self) -> DurableResult<DateTime<Utc>> {
+        self.inner.server_now().await
+    }
+    async fn create_workflow(&self, record: WorkflowRecord) -> DurableResult<()> {
+        self.inner.create_workflow(record).await
+    }
+    async fn get_workflow(&self, workflow_id: &str) -> DurableResult<Option<WorkflowRecord>> {
+        self.inner.get_workflow(workflow_id).await
+    }
+    async fn list_workflows_page(
+        &self,
+        query: &ListWorkflowsQuery,
+    ) -> DurableResult<ListWorkflowsPage> {
+        self.inner.list_workflows_page(query).await
+    }
+    async fn workflow_summary(&self) -> DurableResult<WorkflowSummary> {
+        self.inner.workflow_summary().await
+    }
+    async fn claim_next_workflow(
+        &self,
+        worker_id: &str,
+        queue: &str,
+        lease_duration: Duration,
+    ) -> DurableResult<Option<ClaimedWorkflow>> {
+        self.inner
+            .claim_next_workflow(worker_id, queue, lease_duration)
+            .await
+    }
+    async fn renew_lease(
+        &self,
+        workflow_id: &str,
+        worker_id: &str,
+        attempt: u32,
+        lease_duration: Duration,
+    ) -> DurableResult<bool> {
+        if self.fail_renew.load(Ordering::SeqCst) {
+            return Err(DurableError::Storage("network partition".into()));
+        }
+        self.inner
+            .renew_lease(workflow_id, worker_id, attempt, lease_duration)
+            .await
+    }
+    async fn release_lease(
+        &self,
+        workflow_id: &str,
+        worker_id: &str,
+        attempt: u32,
+        backoff: Duration,
+        count_failure: bool,
+    ) -> DurableResult<()> {
+        self.inner
+            .release_lease(workflow_id, worker_id, attempt, backoff, count_failure)
+            .await
+    }
+    async fn append_journal(
+        &self,
+        workflow_id: &str,
+        worker_id: &str,
+        attempt: u32,
+        entry: JournalEntry,
+    ) -> DurableResult<()> {
+        if self.fail_append_once.swap(false, Ordering::SeqCst) {
+            return Err(DurableError::Storage("transient db hiccup".into()));
+        }
+        self.inner
+            .append_journal(workflow_id, worker_id, attempt, entry)
+            .await
+    }
+    async fn get_journal(&self, workflow_id: &str) -> DurableResult<Vec<JournalEntry>> {
+        self.inner.get_journal(workflow_id).await
+    }
+    async fn complete_workflow(
+        &self,
+        workflow_id: &str,
+        worker_id: &str,
+        attempt: u32,
+        output: Value,
+    ) -> DurableResult<()> {
+        self.inner
+            .complete_workflow(workflow_id, worker_id, attempt, output)
+            .await
+    }
+    async fn fail_workflow(
+        &self,
+        workflow_id: &str,
+        worker_id: &str,
+        attempt: u32,
+        error: String,
+    ) -> DurableResult<()> {
+        self.inner
+            .fail_workflow(workflow_id, worker_id, attempt, error)
+            .await
+    }
+    async fn suspend_workflow(
+        &self,
+        workflow_id: &str,
+        worker_id: &str,
+        attempt: u32,
+        reason: SuspendReason,
+    ) -> DurableResult<()> {
+        self.inner
+            .suspend_workflow(workflow_id, worker_id, attempt, reason)
+            .await
+    }
+    async fn cancel_workflow(&self, workflow_id: &str) -> DurableResult<bool> {
+        self.inner.cancel_workflow(workflow_id).await
+    }
+    async fn send_signal(
+        &self,
+        workflow_id: &str,
+        signal_name: &str,
+        payload: Value,
+    ) -> DurableResult<()> {
+        self.inner
+            .send_signal(workflow_id, signal_name, payload)
+            .await
+    }
+    async fn consume_signal_and_journal(
+        &self,
+        workflow_id: &str,
+        worker_id: &str,
+        attempt: u32,
+        signal_name: &str,
+        seq: u64,
+        validate: Option<SignalValidator<'_>>,
+    ) -> DurableResult<Option<Value>> {
+        self.inner
+            .consume_signal_and_journal(workflow_id, worker_id, attempt, signal_name, seq, validate)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn partitioned_worker_aborts_at_local_lease_deadline() {
+    let storage = FailingStorageWrapper {
+        inner: InMemoryStorage::new(),
+        fail_renew: Arc::new(AtomicBool::new(true)),
+        fail_append_once: Arc::new(AtomicBool::new(false)),
+    };
+    let finished = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&finished);
+
+    let engine = DurableEngine::builder(storage)
+        .register_fn("partition-test", move |ctx: WorkflowContext, _: ()| {
+            let f = Arc::clone(&f);
+            async move {
+                ctx.step("long-io", || {
+                    let f = Arc::clone(&f);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        f.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                })
+                .no_retry()
+                .await
+            }
+        })
+        .build();
+
+    engine.start_by_name("partition-test", ()).await.unwrap();
+    let t0 = Instant::now();
+    engine
+        .run_once(
+            "w-part",
+            Duration::from_millis(100),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap();
+
+    assert!(!finished.load(Ordering::SeqCst));
+    assert!(t0.elapsed() < Duration::from_millis(350));
+}
+
+#[tokio::test]
+async fn transient_storage_error_releases_lease_and_recovers() {
+    let storage = FailingStorageWrapper {
+        inner: InMemoryStorage::new(),
+        fail_renew: Arc::new(AtomicBool::new(false)),
+        fail_append_once: Arc::new(AtomicBool::new(true)),
+    };
+
+    let engine = DurableEngine::builder(storage)
+        .register_fn("transient-db", |ctx: WorkflowContext, _: ()| async move {
+            let v = ctx
+                .step("write-step", || async { Ok("recovered".to_string()) })
+                .no_retry()
+                .await?;
+            Ok(v)
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("transient-db", ()).await.unwrap();
+    let worker = engine.spawn_worker(
+        WorkerConfig::default()
+            .with_poll_interval(Duration::from_millis(10))
+            .with_release_backoff(Duration::from_millis(20)),
+    );
+
+    let out: String = engine
+        .wait_for_result(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    worker.shutdown().await;
+    assert_eq!(out, "recovered");
+}
+
+#[tokio::test]
+async fn panicking_workflow_is_isolated_and_fails_at_max_attempts() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let r = Arc::clone(&runs);
+
+    let engine = DurableEngine::builder(InMemoryStorage::new())
+        .register_fn("panicky", move |_ctx: WorkflowContext, _: ()| {
+            let r = Arc::clone(&r);
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                panic!("simulated user bug");
+                #[allow(unreachable_code)]
+                Ok(())
+            }
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("panicky", ()).await.unwrap();
+    let worker = engine.spawn_worker(
+        WorkerConfig::default()
+            .with_poll_interval(Duration::from_millis(10))
+            .with_release_backoff(Duration::from_millis(15))
+            .with_max_workflow_attempts(Some(3)),
+    );
+
+    let err = engine
+        .wait_for_result::<()>(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    worker.shutdown().await;
+
+    assert!(
+        matches!(err, DurableError::WorkflowFailed(ref msg) if msg.contains("simulated user bug"))
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn unregistered_workflow_releases_lease_for_capable_worker() {
+    let shared = InMemoryStorage::new();
+    let v2_engine = DurableEngine::builder(shared.clone())
+        .register_fn("rolling-v2", |_ctx: WorkflowContext, n: i32| async move {
+            Ok(n * 2)
+        })
+        .build();
+    let v1_engine = DurableEngine::builder(shared.clone()).build();
+
+    let wf_id = v2_engine.start_by_name("rolling-v2", 21).await.unwrap();
+
+    // Old worker claims it, does not have `rolling-v2`, and releases lease (not fail!).
+    assert!(
+        v1_engine
+            .run_once("old-pod", Duration::from_secs(10), Duration::from_secs(3))
+            .await
+            .unwrap()
+    );
+    assert_ne!(
+        shared.get_workflow(&wf_id).await.unwrap().unwrap().status,
+        WorkflowStatus::Failed
+    );
+
+    let w2 = v2_engine
+        .spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
+    let out: i32 = v2_engine
+        .wait_for_result(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    w2.shutdown().await;
+    assert_eq!(out, 42);
+}
+
+#[tokio::test]
+async fn malformed_signal_skipped_without_failing_workflow() {
+    let engine = DurableEngine::builder(InMemoryStorage::new())
+        .register_fn("sig-valid", |ctx: WorkflowContext, _: ()| async move {
+            let approval: Approval = ctx.wait_signal("approval").await?;
+            Ok(approval)
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("sig-valid", ()).await.unwrap();
+    let worker =
+        engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
+
+    wait_for_status(
+        &engine,
+        &wf_id,
+        WorkflowStatus::Suspended,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Send malformed signal first -> workflow skips it and re-suspends cleanly.
+    engine
+        .send_signal(&wf_id, "approval", json!({ "unexpected": true }))
+        .await
+        .unwrap();
+    wait_for_status(
+        &engine,
+        &wf_id,
+        WorkflowStatus::Suspended,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Now send valid signal -> completes cleanly with 1 journal entry.
+    engine
+        .send_signal(
+            &wf_id,
+            "approval",
+            Approval {
+                approved: true,
+                reviewer: "dana".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let got: Approval = engine
+        .wait_for_result(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    worker.shutdown().await;
+
+    assert_eq!(got.reviewer, "dana");
+    assert_eq!(engine.get_journal(&wf_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn swallowed_non_determinism_and_lease_lost_cannot_escape() {
+    let storage = InMemoryStorage::new();
+    let engine = DurableEngine::builder(storage.clone())
+        .register_fn("swallow-nondet", |ctx: WorkflowContext, _: ()| async move {
+            // Deliberately ignore the Result!
+            let _ = ctx
+                .step("renamed-step", || async { Ok("wrong".to_string()) })
+                .no_retry()
+                .await;
+            Ok("swallowed".to_string())
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("swallow-nondet", ()).await.unwrap();
+    let c = storage
+        .claim_next_workflow("seeder", DEFAULT_QUEUE, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    storage
+        .append_journal(
+            &wf_id,
+            "seeder",
+            c.record.attempt,
+            JournalEntry {
+                workflow_id: wf_id.clone(),
+                seq: 0,
+                kind: EntryKind::Step {
+                    name: "original-step".into(),
+                    outcome: StepOutcome::Ok(json!("ok")),
+                },
+                created_at: c.claimed_at,
+            },
+        )
+        .await
+        .unwrap();
+    storage
+        .release_lease(&wf_id, "seeder", c.record.attempt, Duration::ZERO, false)
+        .await
+        .unwrap();
+
+    let worker =
+        engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
+    let err = engine
+        .wait_for_result::<String>(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    worker.shutdown().await;
+
+    assert!(matches!(err, DurableError::WorkflowFailed(ref m) if m.contains("non-determinism")));
+}
+
+#[tokio::test]
+async fn concurrent_join_and_select_drop_on_workflow_context() {
+    let engine = DurableEngine::builder(InMemoryStorage::new())
+        .register_fn("concurrent-ctx", |ctx: WorkflowContext, _: ()| async move {
+            let (a, b) = tokio::try_join!(
+                ctx.step("left", || async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(10i32)
+                })
+                .no_retry(),
+                ctx.step("right", || async { Ok(32i32) }).no_retry(),
+            )?;
+
+            let fast_winner = tokio::select! {
+                biased;
+                _ = ctx.sleep("never-fires", Duration::from_secs(60)) => 0i32,
+                res = ctx.step("fast", || async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(a + b)
+                }).no_retry() => res?,
+            };
+            // Yield with in_flight_io == 0: SuspendGuard must have cleared `never-fires`.
+            tokio::task::yield_now().await;
+            Ok(fast_winner)
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("concurrent-ctx", ()).await.unwrap();
+    let worker =
+        engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
+    let out: i32 = engine
+        .wait_for_result(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    worker.shutdown().await;
+    assert_eq!(out, 42);
+}
+
+#[tokio::test]
+async fn retry_exhaustion_and_caught_step_failed_saga_replay() {
+    let charge_runs = Arc::new(AtomicUsize::new(0));
+    let compensate_runs = Arc::new(AtomicUsize::new(0));
+    let cr = Arc::clone(&charge_runs);
+    let cmp = Arc::clone(&compensate_runs);
+
+    let engine = DurableEngine::builder(InMemoryStorage::new())
+        .register_fn("saga-wf", move |ctx: WorkflowContext, _: ()| {
+            let cr = Arc::clone(&cr);
+            let cmp = Arc::clone(&cmp);
+            async move {
+                let charge_res: DurableResult<String> = ctx
+                    .step("charge-card", || {
+                        let cr = Arc::clone(&cr);
+                        async move {
+                            cr.fetch_add(1, Ordering::SeqCst);
+                            Err(StepError::retryable("gateway timeout"))
+                        }
+                    })
+                    .retry(RetryPolicy::fixed(3, Duration::from_millis(5)))
+                    .await;
+
+                match charge_res {
+                    Ok(tx) => Ok(tx),
+                    Err(err) if err.is_business_error() => {
+                        let comp = ctx
+                            .step("release-inventory", || {
+                                let cmp = Arc::clone(&cmp);
+                                async move {
+                                    cmp.fetch_add(1, Ordering::SeqCst);
+                                    Ok("compensated".to_string())
+                                }
+                            })
+                            .no_retry()
+                            .await?;
+                        // Force suspend + replay AFTER saga compensation to verify deterministic replay.
+                        ctx.sleep("audit-delay", Duration::from_millis(20)).await?;
+                        Ok(comp)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("saga-wf", ()).await.unwrap();
+    let worker =
+        engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
+    let out: String = engine
+        .wait_for_result(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    worker.shutdown().await;
+
+    assert_eq!(out, "compensated");
+    assert_eq!(
+        charge_runs.load(Ordering::SeqCst),
+        3,
+        "failed step should run exactly 3 times and replay from journal without re-running"
+    );
+    assert_eq!(compensate_runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deterministic_ctx_now_across_replay() {
+    let seen_times = Arc::new(Mutex::new(Vec::<DateTime<Utc>>::new()));
+    let st = Arc::clone(&seen_times);
+
+    let engine = DurableEngine::builder(InMemoryStorage::new())
+        .register_fn("now-wf", move |ctx: WorkflowContext, _: ()| {
+            let st = Arc::clone(&st);
+            async move {
+                let t = ctx.now().await?;
+                st.lock().await.push(t);
+                ctx.sleep("wait", Duration::from_millis(25)).await?;
+                Ok(t)
+            }
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("now-wf", ()).await.unwrap();
+    let worker =
+        engine.spawn_worker(WorkerConfig::default().with_poll_interval(Duration::from_millis(10)));
+    let result: DateTime<Utc> = engine
+        .wait_for_result(&wf_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    worker.shutdown().await;
+
+    let times = seen_times.lock().await;
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[0], times[1]);
+    assert_eq!(times[0], result);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_drains_in_flight_steps_and_abort_stops_them() {
+    let started = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&started);
+
+    let engine = DurableEngine::builder(InMemoryStorage::new())
+        .register_fn("drain-wf", move |ctx: WorkflowContext, _: ()| {
+            let s = Arc::clone(&s);
+            async move {
+                ctx.step("work", || {
+                    let s = Arc::clone(&s);
+                    async move {
+                        s.store(true, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Ok("drained".to_string())
+                    }
+                })
+                .no_retry()
+                .await
+            }
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("drain-wf", ()).await.unwrap();
+    let worker = engine.spawn_worker(
+        WorkerConfig::default()
+            .with_poll_interval(Duration::from_millis(10))
+            .with_shutdown_timeout(Some(Duration::from_secs(5))),
+    );
+
+    wait_for_flag(&started, Duration::from_secs(2)).await;
+    // Graceful shutdown must wait for the in-flight step to finish and commit.
+    worker.shutdown().await;
+
+    let out: String = engine
+        .wait_for_result(&wf_id, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(out, "drained");
 }

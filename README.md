@@ -17,7 +17,7 @@ An embedded durable execution framework for writing crash-resilient, long-runnin
 
 At a high level, it provides:
 
-* **Deterministic replay** over an append-only execution journal so completed steps are never re-executed after a crash or restart.
+* **Deterministic replay** over an append-only execution journal so committed steps are returned from history on replay instead of re-running (steps execute *at-least-once* across hard crashes between a side effect and its journal commit, so external calls should be idempotent).
 * **Durable timers and signals** that suspend workflows at the `Future` layer without holding worker tasks in memory.
 * **PostgreSQL persistence** using `FOR UPDATE SKIP LOCKED`, task queues, leases, heartbeats, and row-level fencing for multi-worker execution.
 
@@ -121,14 +121,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-More runnable code can be found in [`crates/durable-engine/examples/order_fulfillment.rs`](crates/durable-engine/examples/order_fulfillment.rs).
+More runnable code can be found in [`crates/durable-engine/examples/order_fulfillment.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/order_fulfillment.rs).
 
 ## Workspace Crates
 
-* [`durable-core`](crates/durable-core): Core replay engine, `Workflow` trait, worker runtime, `Storage` trait, and `InMemoryStorage`.
-* [`durable-postgres`](crates/durable-postgres): PostgreSQL `Storage` implementation built on `sqlx`.
-* [`durable-ui`](crates/durable-ui): Embedded web monitoring UI (Axum router and standalone binary) for inspecting workflows, journals, signals, and cancellations.
-* [`durable-engine`](crates/durable-engine): Top-level facade crate re-exporting `durable-core` and `durable-postgres` (via the default `postgres` feature).
+* [`durable-core`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-core): Core replay engine, `Workflow` trait, worker runtime, `Storage` trait, and `InMemoryStorage`.
+* [`durable-postgres`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-postgres): PostgreSQL `Storage` implementation built on `sqlx` (with TLS via `rustls`).
+* [`durable-ui`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-ui): Embedded web monitoring UI (Axum router and standalone binary) for inspecting workflows, journals, signals, and cancellations.
+* [`durable-engine`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-engine): Top-level facade crate re-exporting `durable-core` and `durable-postgres` (via the default `postgres` feature).
 
 ## Monitoring UI
 
@@ -160,7 +160,7 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/durable \
 
 ## Contributing
 
-Thanks for your interest in contributing! See [CONTRIBUTING.md](CONTRIBUTING.md) for development instructions and [ARCHITECTURE.md](ARCHITECTURE.md) for a map of the codebase.
+Thanks for your interest in contributing! See [CONTRIBUTING.md](https://github.com/shellrean/durable-engine-rs/blob/main/CONTRIBUTING.md) for development instructions and [ARCHITECTURE.md](https://github.com/shellrean/durable-engine-rs/blob/main/ARCHITECTURE.md) for a map of the codebase.
 
 ## License
 

@@ -9,14 +9,21 @@ use chrono::Utc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::context::WorkflowContext;
 use crate::error::{DurableError, DurableResult};
 use crate::retry::RetryPolicy;
 use crate::storage::Storage;
-use crate::types::{ClaimedWorkflow, DEFAULT_QUEUE, JournalEntry, WorkflowRecord, WorkflowStatus};
-use crate::worker::{WorkerConfig, WorkerHandle, execute_claimed_workflow, spawn_worker_loop};
+use crate::types::{
+    ClaimedWorkflow, DEFAULT_QUEUE, JournalEntry, ListWorkflowsPage, ListWorkflowsQuery,
+    WorkflowRecord, WorkflowStatus, WorkflowSummary,
+};
+use crate::worker::{
+    DEFAULT_MAX_WORKFLOW_ATTEMPTS, DEFAULT_RELEASE_BACKOFF, WorkerConfig, WorkerHandle,
+    execute_claimed_workflow, spawn_worker_loop,
+};
 use crate::workflow::Workflow;
 
 pub(crate) type BoxedWorkflowFn = Arc<
@@ -66,7 +73,9 @@ impl DurableEngineBuilder {
                 Ok(serde_json::to_value(output)?)
             })
         });
-        self.workflows.insert(W::NAME.to_string(), boxed);
+        if self.workflows.insert(W::NAME.to_string(), boxed).is_some() {
+            warn!(workflow_type = %W::NAME, "overwriting previously registered workflow");
+        }
         self
     }
 
@@ -82,6 +91,7 @@ impl DurableEngineBuilder {
         F: Fn(WorkflowContext, In) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = DurableResult<Out>> + Send + 'static,
     {
+        let name = workflow_type.into();
         let handler = Arc::new(handler);
         let boxed: BoxedWorkflowFn = Arc::new(move |ctx: WorkflowContext, raw_input: Value| {
             let handler = Arc::clone(&handler);
@@ -91,7 +101,9 @@ impl DurableEngineBuilder {
                 Ok(serde_json::to_value(output)?)
             })
         });
-        self.workflows.insert(workflow_type.into(), boxed);
+        if self.workflows.insert(name.clone(), boxed).is_some() {
+            warn!(workflow_type = %name, "overwriting previously registered workflow");
+        }
         self
     }
 
@@ -204,10 +216,8 @@ impl DurableEngine {
         workflow_id: impl Into<String>,
         input: W::Input,
     ) -> DurableResult<WorkflowHandle<W::Output>> {
-        let id = self
-            .start_by_name_with_id_on_queue(workflow_id, W::NAME, W::QUEUE, input)
-            .await?;
-        Ok(self.handle::<W>(id))
+        self.start_with_id_on_queue::<W>(workflow_id, W::QUEUE, input)
+            .await
     }
 
     /// Start a strongly-typed [`Workflow`] targeting an explicit task `queue`.
@@ -217,8 +227,18 @@ impl DurableEngine {
         input: W::Input,
     ) -> DurableResult<WorkflowHandle<W::Output>> {
         let id = Uuid::new_v4().to_string();
+        self.start_with_id_on_queue::<W>(id, queue, input).await
+    }
+
+    /// Start a strongly-typed [`Workflow`] with an explicit `workflow_id` and task `queue`.
+    pub async fn start_with_id_on_queue<W: Workflow>(
+        &self,
+        workflow_id: impl Into<String>,
+        queue: &str,
+        input: W::Input,
+    ) -> DurableResult<WorkflowHandle<W::Output>> {
         let id = self
-            .start_by_name_with_id_on_queue(id, W::NAME, queue, input)
+            .start_by_name_with_id_on_queue(workflow_id, W::NAME, queue, input)
             .await?;
         Ok(self.handle::<W>(id))
     }
@@ -273,6 +293,7 @@ impl DurableEngine {
 
         let workflow_id = workflow_id.into();
         let raw_input = serde_json::to_value(input)?;
+        // Timestamps are stamped authoritatively by `Storage::create_workflow`.
         let record = WorkflowRecord::new_on_queue(
             workflow_id.clone(),
             workflow_type.to_string(),
@@ -285,6 +306,8 @@ impl DurableEngine {
     }
 
     /// Deliver a durable signal to a workflow instance.
+    ///
+    /// Returns [`DurableError::WorkflowTerminal`] if the workflow is already in a terminal state.
     pub async fn send_signal<P: Serialize>(
         &self,
         workflow_id: &str,
@@ -293,13 +316,13 @@ impl DurableEngine {
     ) -> DurableResult<()> {
         let raw_payload = serde_json::to_value(payload)?;
         self.storage
-            .send_signal(workflow_id, signal_name, raw_payload, Utc::now())
+            .send_signal(workflow_id, signal_name, raw_payload)
             .await
     }
 
     /// Cancel a non-terminal workflow. Returns `true` if transitioned to `Cancelled`.
     pub async fn cancel_workflow(&self, workflow_id: &str) -> DurableResult<bool> {
-        self.storage.cancel_workflow(workflow_id, Utc::now()).await
+        self.storage.cancel_workflow(workflow_id).await
     }
 
     /// Inspect a workflow record by ID.
@@ -312,7 +335,8 @@ impl DurableEngine {
         self.storage.get_journal(workflow_id).await
     }
 
-    /// List workflow records, optionally filtered by [`WorkflowStatus`].
+    /// List up to [`ListWorkflowsQuery::MAX_LIMIT`] workflow records, optionally filtered by
+    /// [`WorkflowStatus`].
     pub async fn list_workflows(
         &self,
         status: Option<WorkflowStatus>,
@@ -320,14 +344,31 @@ impl DurableEngine {
         self.storage.list_workflows(status).await
     }
 
-    /// Poll storage until `workflow_id` reaches a terminal status or `timeout` elapses.
+    /// Paginated, filtered listing of workflows ordered by `(updated_at DESC, id DESC)`.
+    pub async fn list_workflows_page(
+        &self,
+        query: &ListWorkflowsQuery,
+    ) -> DurableResult<ListWorkflowsPage> {
+        self.storage.list_workflows_page(query).await
+    }
+
+    /// Lightweight aggregate counts by status and discovered task queues.
+    pub async fn workflow_summary(&self) -> DurableResult<WorkflowSummary> {
+        self.storage.workflow_summary().await
+    }
+
+    /// Poll storage with adaptive backoff (`20ms..=250ms`) until `workflow_id` reaches a
+    /// terminal status or `timeout` elapses.
     pub async fn wait_for_result<Out: DeserializeOwned>(
         &self,
         workflow_id: &str,
         timeout: Duration,
     ) -> DurableResult<Out> {
-        let deadline = Instant::now() + timeout;
-        let poll_interval = Duration::from_millis(20);
+        const MIN_POLL: Duration = Duration::from_millis(20);
+        const MAX_POLL: Duration = Duration::from_millis(250);
+
+        let deadline = Instant::now().checked_add(timeout);
+        let mut poll_interval = MIN_POLL;
 
         loop {
             let record = self
@@ -352,10 +393,18 @@ impl DurableEngine {
                     return Err(DurableError::WorkflowCancelled(workflow_id.to_string()));
                 }
                 WorkflowStatus::Pending | WorkflowStatus::Running | WorkflowStatus::Suspended => {
-                    if Instant::now() >= deadline {
-                        return Err(DurableError::Timeout(workflow_id.to_string()));
-                    }
-                    tokio::time::sleep(poll_interval).await;
+                    let sleep_for = match deadline {
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Err(DurableError::Timeout(workflow_id.to_string()));
+                            }
+                            poll_interval.min(dl.saturating_duration_since(now))
+                        }
+                        None => poll_interval,
+                    };
+                    tokio::time::sleep(sleep_for).await;
+                    poll_interval = poll_interval.saturating_mul(2).min(MAX_POLL);
                 }
             }
         }
@@ -388,7 +437,7 @@ impl DurableEngine {
     ) -> DurableResult<bool> {
         let Some(claimed) = self
             .storage
-            .claim_next_workflow(worker_id, queue, lease_duration, Utc::now())
+            .claim_next_workflow(worker_id, queue, lease_duration)
             .await?
         else {
             return Ok(false);
@@ -417,6 +466,8 @@ impl DurableEngine {
             worker_id,
             lease_duration,
             heartbeat_interval,
+            Some(DEFAULT_MAX_WORKFLOW_ATTEMPTS),
+            DEFAULT_RELEASE_BACKOFF,
         )
         .await;
     }

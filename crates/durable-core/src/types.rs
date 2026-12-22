@@ -52,6 +52,12 @@ impl WorkflowStatus {
     }
 }
 
+impl std::fmt::Display for WorkflowStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Reason why a workflow suspended its execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -84,7 +90,12 @@ pub struct WorkflowRecord {
     pub waiting_signal: Option<String>,
     pub lease_owner: Option<String>,
     pub lease_expires_at: Option<DateTime<Utc>>,
+    /// Monotonic claim counter serving as a fencing token for lease-checked mutations.
     pub attempt: u32,
+    /// Number of consecutive claims that ended in a crash, panic, or failure-counted
+    /// lease release. Reset to `0` whenever a turn suspends cleanly.
+    #[serde(default)]
+    pub consecutive_failures: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -116,6 +127,7 @@ impl WorkflowRecord {
             lease_owner: None,
             lease_expires_at: None,
             attempt: 0,
+            consecutive_failures: 0,
             created_at: now,
             updated_at: now,
         }
@@ -182,9 +194,68 @@ pub struct SignalRecord {
     pub created_at: DateTime<Utc>,
 }
 
-/// Workflow record bundled with its full journal when claimed by a worker.
+/// Workflow record bundled with its full journal and authoritative claim timestamp.
 #[derive(Debug, Clone)]
 pub struct ClaimedWorkflow {
     pub record: WorkflowRecord,
     pub journal: Vec<JournalEntry>,
+    /// Authoritative storage timestamp recorded when this workflow was claimed.
+    pub claimed_at: DateTime<Utc>,
+}
+
+/// Query parameters for paginated workflow listing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListWorkflowsQuery {
+    pub status: Option<WorkflowStatus>,
+    pub queue: Option<String>,
+    /// Case-insensitive substring filter matching `id`, `workflow_type`, or `queue`.
+    pub search: Option<String>,
+    /// Maximum records to return (`0` uses [`Self::DEFAULT_LIMIT`]; capped at [`Self::MAX_LIMIT`]).
+    pub limit: u32,
+    /// Number of matching records to skip.
+    pub offset: u64,
+}
+
+impl ListWorkflowsQuery {
+    pub const DEFAULT_LIMIT: u32 = 50;
+    pub const MAX_LIMIT: u32 = 500;
+
+    pub fn new() -> Self {
+        Self {
+            status: None,
+            queue: None,
+            search: None,
+            limit: Self::DEFAULT_LIMIT,
+            offset: 0,
+        }
+    }
+
+    pub fn effective_limit(&self) -> u32 {
+        if self.limit == 0 {
+            Self::DEFAULT_LIMIT
+        } else {
+            self.limit.min(Self::MAX_LIMIT)
+        }
+    }
+}
+
+/// Paginated page of workflow records returned by [`crate::Storage::list_workflows_page`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListWorkflowsPage {
+    pub workflows: Vec<WorkflowRecord>,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+/// Lightweight aggregate workflow counts by status and discovered task queues.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSummary {
+    pub total: u64,
+    pub pending: u64,
+    pub running: u64,
+    pub suspended: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub queues: Vec<String>,
 }
