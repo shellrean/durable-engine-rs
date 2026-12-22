@@ -21,7 +21,14 @@ At a high level, it provides:
 
 * **Deterministic replay** over an append-only execution journal so committed steps are returned from history on replay instead of re-running (steps execute *at-least-once* across hard crashes between a side effect and its journal commit, so external calls should be idempotent).
 * **Durable timers and signals** that suspend workflows at the `Future` layer without holding worker tasks in memory.
-* **PostgreSQL persistence** using `FOR UPDATE SKIP LOCKED`, task queues, leases, heartbeats, and row-level fencing for multi-worker execution.
+* **PostgreSQL persistence** using `FOR UPDATE SKIP LOCKED`, task queues, leases, heartbeats, and row-level monotonic `attempt` fencing for multi-worker execution.
+
+## Documentation
+
+* **User Guide ([The Durable Engine Book](https://shellrean.github.io/durable-engine-rs/))**: End-to-end guide covering determinism rules, retries & sagas, timers & signals, PostgreSQL production operations, monitoring UI, and testing with `ManualClock`.
+* **API Reference (`docs.rs`)**: [`durable-engine`](https://docs.rs/durable-engine) · [`durable-core`](https://docs.rs/durable-core) · [`durable-postgres`](https://docs.rs/durable-postgres) · [`durable-ui`](https://docs.rs/durable-ui)
+* **Architecture**: [ARCHITECTURE.md](https://github.com/shellrean/durable-engine-rs/blob/main/ARCHITECTURE.md)
+* **Changelog & Migration Guide**: [CHANGELOG.md](https://github.com/shellrean/durable-engine-rs/blob/main/CHANGELOG.md)
 
 ## Overview
 
@@ -31,7 +38,7 @@ The main components are:
 
 * A `Workflow` trait and `WorkflowContext` exposing durable primitives (`step`, `sleep`, `wait_signal`, `wait_signal_timeout`, `now`, `uuid`).
 * A concurrent worker pool (`WorkerConfig` / `WorkerHandle`) scoped by task queue that claims work, renews leases in the background, and recovers workflows from crashed workers.
-* A pluggable `Storage` trait with a production PostgreSQL backend (`durable-postgres`) and an in-memory backend (`InMemoryStorage`) for tests.
+* A pluggable `Storage` trait with a production PostgreSQL backend (`durable-postgres`) and an in-memory backend (`InMemoryStorage` with optional `ManualClock`) for fast deterministic tests.
 
 ## Example
 
@@ -123,12 +130,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-More runnable code can be found in [`crates/durable-engine/examples/order_fulfillment.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/order_fulfillment.rs).
+### Runnable Examples
+
+All examples run out of the box with zero setup (using `InMemoryStorage` when `DATABASE_URL` is unset):
+
+* [`order_fulfillment.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/order_fulfillment.rs) — Typed `Workflow` with retries, durable timer, signal-with-timeout, and journal inspection (`cargo run -p durable-engine --example order_fulfillment`).
+* [`saga_compensation.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/saga_compensation.rs) — Catching terminal business failures (`err.is_business_error()`) and running idempotent compensation steps safely across replays (`cargo run -p durable-engine --example saga_compensation`).
+* [`testing_manual_clock.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/testing_manual_clock.rs) — Deterministic testing of a 24-hour durable sleep and signal timeout in milliseconds using `InMemoryStorage::with_manual_clock()` (`cargo run -p durable-engine --example testing_manual_clock`).
 
 ## Workspace Crates
 
-* [`durable-core`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-core): Core replay engine, `Workflow` trait, worker runtime, `Storage` trait, and `InMemoryStorage`.
-* [`durable-postgres`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-postgres): PostgreSQL `Storage` implementation built on `sqlx` (with TLS via `rustls`).
+* [`durable-core`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-core): Core replay engine, `Workflow` trait, worker runtime, `Storage` trait, `InMemoryStorage`, `ManualClock`, and `conformance` suite.
+* [`durable-postgres`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-postgres): PostgreSQL `Storage` implementation built on `sqlx` (with TLS via `rustls`) and `PostgresConfig`.
 * [`durable-ui`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-ui): Embedded web monitoring UI (Axum router and standalone binary) for inspecting workflows, journals, signals, and cancellations.
 * [`durable-engine`](https://github.com/shellrean/durable-engine-rs/tree/main/crates/durable-engine): Top-level facade crate re-exporting `durable-core` and `durable-postgres` (via the default `postgres` feature).
 
@@ -140,12 +153,19 @@ Run the standalone monitoring UI against PostgreSQL or in-memory demo mode:
 # Demo mode (no database required)
 cargo run -p durable-ui --bin durable-ui -- --demo
 
-# Connected to PostgreSQL
+# Connected to PostgreSQL (schema migrations are opt-in via --migrate)
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/durable \
-  cargo run -p durable-ui --bin durable-ui
+  cargo run -p durable-ui --bin durable-ui -- --migrate
+
+# Hardened production deployment (Bearer auth + read-only mode)
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/durable \
+  cargo run -p durable-ui --bin durable-ui -- \
+    --bind 0.0.0.0:3100 \
+    --read-only \
+    --auth-token "$DURABLE_UI_AUTH_TOKEN"
 ```
 
-Or mount it inside an existing Axum server with `Router::new().nest("/durable", durable_ui::router(storage))`.
+Or mount it inside an existing Axum server with `Router::new().nest("/durable", durable_ui::router(storage))` (or `durable_ui::router_with_config(storage, UiConfig::default().with_read_only(true).with_auth_token(...))`).
 
 ## Running Tests
 

@@ -13,6 +13,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shellrean/durable-engine-rs"
+homepage = "https://shellrean.github.io/durable-engine-rs/"
 keywords = ["durable-execution", "workflow", "async", "tokio", "postgres"]
 categories = ["asynchronous", "database", "concurrency"]
 

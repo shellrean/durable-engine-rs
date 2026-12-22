@@ -1,0 +1,29 @@
+[book]
+title = "The Durable Engine Book"
+description = "User guide for durable-engine — embedded journal/replay durable execution for Rust."
+authors = ["durable-engine contributors"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/shellrean/durable-engine-rs"
+git-repository-icon = "fa-github"
+edit-url-template = "https://github.com/shellrean/durable-engine-rs/edit/main/docs/{path}"
+site-url = "/durable-engine-rs/"
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1
+expand = true
+heading-split-level = 3

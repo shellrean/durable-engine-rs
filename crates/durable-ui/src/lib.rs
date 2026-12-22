@@ -1,15 +1,26 @@
 //! Embedded web monitoring UI and JSON API for `durable-engine`.
 //!
+//! Provides both an embeddable Axum [`Router`] and a standalone CLI binary (`durable-ui`,
+//! gated behind the default `cli` feature) for inspecting workflows, paginated lists,
+//! execution journals, waterfall timelines, signals, and cancellations.
+//!
 //! # Mounting inside an existing Axum application
 //!
 //! ```no_run
 //! use std::sync::Arc;
+//! use std::time::Duration;
 //! use axum::Router;
 //! use durable_core::InMemoryStorage;
+//! use durable_ui::UiConfig;
 //!
 //! # async fn example() {
 //! let storage = Arc::new(InMemoryStorage::new());
-//! let app = Router::new().nest("/durable", durable_ui::router(storage));
+//! let config = UiConfig::default()
+//!     .with_read_only(false)
+//!     .with_auth_token("replace-with-secret")
+//!     .with_request_timeout(Duration::from_secs(15));
+//!
+//! let app = Router::new().nest("/durable", durable_ui::router_with_config(storage, config));
 //! # let _ = app;
 //! # }
 //! ```
@@ -19,13 +30,45 @@
 //! ```no_run
 //! use std::sync::Arc;
 //! use durable_core::InMemoryStorage;
+//! use durable_ui::UiConfig;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let storage = Arc::new(InMemoryStorage::new());
-//! durable_ui::serve("127.0.0.1:3100", storage).await?;
+//! durable_ui::serve_with_config(
+//!     "127.0.0.1:3100",
+//!     storage,
+//!     UiConfig::default().with_read_only(true),
+//! )
+//! .await?;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Standalone CLI Options (`durable-ui`)
+//!
+//! - `--demo`: Run with live in-memory sample workflows (no database required).
+//! - `--bind <ADDR>` / `DURABLE_UI_BIND`: Listen address (default `127.0.0.1:3100`).
+//! - `--database-url <URL>` / `DATABASE_URL`: PostgreSQL connection string.
+//! - `--migrate`: Opt-in flag to run PostgreSQL schema migrations on startup.
+//! - `--read-only` / `DURABLE_UI_READ_ONLY`: Reject mutating endpoints (`403 Forbidden`).
+//! - `--auth-token <TOKEN>` / `DURABLE_UI_AUTH_TOKEN`: Require `Authorization: Bearer <TOKEN>`
+//!   on all `/api/*` routes.
+//!
+//! # HTTP API & Security Headers
+//!
+//! | Method & Path | Description |
+//! | --- | --- |
+//! | `GET /` | Embedded single-file HTML/CSS/JS monitoring UI |
+//! | `GET /api/summary` | Lightweight aggregate status counts & discovered task queues |
+//! | `GET /api/workflows` | Paginated listing (`status`, `queue`, `q`, `limit`, `offset`) |
+//! | `GET /api/workflows/{id}` | Workflow record and ordered execution journal |
+//! | `POST /api/workflows/{id}/signals` | Send a signal (`{"name": "...", "payload": ...}`) |
+//! | `POST /api/workflows/{id}/cancel` | Cancel a non-terminal workflow |
+//!
+//! All responses include `Content-Security-Policy`, `X-Frame-Options: DENY`,
+//! `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Mutating `POST`
+//! routes enforce CSRF protection: requests must send `X-Durable-UI: 1` (or
+//! `Content-Type: application/json` for `/signals`).
 
 use std::sync::Arc;
 use std::time::Duration;

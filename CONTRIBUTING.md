@@ -48,6 +48,25 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/durable \
   cargo test --workspace -- --ignored
 ```
 
+## Documentation
+
+API documentation lives in crate-level and item-level rustdoc comments, and the user guide (*The Durable Engine Book*) lives in `docs/` as an [`mdBook`](https://rust-lang.github.io/mdBook/) project.
+
+```bash
+# Build and preview Rustdoc API docs locally
+cargo doc --no-deps --workspace --all-features --open
+
+# Run all workspace doctests
+cargo test --doc --workspace
+cargo test --doc --workspace --no-default-features
+
+# Live-preview the mdBook user guide (requires `cargo install mdbook`)
+mdbook serve docs --open
+
+# Verify the mdBook build cleanly
+mdbook build docs
+```
+
 ## Implementing a New Storage Backend
 
 If you are building a new `Storage` implementation (either as a workspace crate or an external crate):

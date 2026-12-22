@@ -1,18 +1,57 @@
 //! PostgreSQL ACID persistence backend for `durable-engine`.
 //!
+//! Built on `sqlx` with TLS enabled via `rustls` (`tls-rustls`), making it ready for
+//! managed PostgreSQL providers (RDS, Cloud SQL, Neon, Supabase) requiring `sslmode=require`.
+//!
 //! # Key Design Choices
 //! - **Unified `runnable_at` Partial Index + `FOR UPDATE SKIP LOCKED`**: Multiple workers claim
-//!   runnable workflows (pending, due timers, expired leases) in O(log N) index order without
-//!   blocking each other or sorting backlog rows.
+//!   runnable workflows (pending, due timers, expired leases) in `O(log N)` index order without
+//!   blocking each other or sorting backlog rows. Idle polls execute a single statement with no
+//!   explicit transaction wrapper.
 //! - **Monotonic Fencing (`attempt`) + Server-Side Expiry (`lease_expires_at > NOW()`)**: Every
 //!   journal append, lease renewal, and state transition verifies `status == 'running'`,
 //!   `lease_owner == worker_id`, `attempt == expected`, and `lease_expires_at > NOW()` against
-//!   PostgreSQL's authoritative clock, eliminating clock-skew lease stealing and ABA split-brain.
+//!   PostgreSQL's authoritative `NOW()` clock, eliminating clock-skew lease stealing and ABA
+//!   split-brain.
 //! - **Race-Free Signals**: Both `suspend_workflow` and `send_signal` run under explicit
 //!   `READ COMMITTED` transactions and lock the workflow row `FOR UPDATE`, preventing lost-wakeup
-//!   races and preserving FIFO signal ordering.
-//! - **Advisory-Locked Versioned Migrations**: `migrate()` serializes schema upgrades with
-//!   `pg_advisory_xact_lock` and records applied versions in `durable_schema_migrations`.
+//!   races, preserving FIFO signal ordering, and rejecting signals on terminal workflows.
+//! - **Advisory-Locked Versioned Migrations**: [`PostgresStorage::migrate`] serializes schema
+//!   upgrades with `pg_advisory_xact_lock` and tracks applied versions in
+//!   `durable_schema_migrations`, making concurrent multi-replica startup safe.
+//! - **Poison-Row Quarantine**: Corrupted workflow or journal rows encountered during
+//!   `claim_next_workflow` are quarantined as `failed` instead of rolling back and starving
+//!   healthy workflows behind them in the queue.
+//!
+//! # Connecting & Running Migrations
+//!
+//! ```rust,no_run
+//! use std::time::Duration;
+//! use durable_postgres::{PostgresConfig, PostgresStorage};
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! // Connect with default pool settings (max_connections = 32, acquire_timeout = 10s).
+//! let url = std::env::var("DATABASE_URL")?;
+//! let storage = PostgresStorage::connect(&url).await?;
+//! storage.migrate().await?;
+//!
+//! // Or customize connection pool sizing & lifetimes explicitly.
+//! let tuned = PostgresStorage::connect_with_config(
+//!     &url,
+//!     PostgresConfig::default()
+//!         .with_max_connections(32)
+//!         .with_min_connections(4)
+//!         .with_acquire_timeout(Duration::from_secs(10))
+//!         .with_idle_timeout(Some(Duration::from_secs(300)))
+//!         .with_max_lifetime(Some(Duration::from_secs(1800))),
+//! )
+//! .await?;
+//! tuned.migrate().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! You can also share an existing application `sqlx::PgPool` via [`PostgresStorage::from_pool`].
 
 use std::time::Duration;
 
