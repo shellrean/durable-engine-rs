@@ -265,10 +265,10 @@ pub mod prelude {
     pub use durable_core::{
         ClaimedWorkflow, DEFAULT_QUEUE, DurableEngine, DurableEngineBuilder, DurableError,
         DurableResult, EntryKind, InMemoryStorage, JournalEntry, ListWorkflowsPage,
-        ListWorkflowsQuery, ManualClock, RetryPolicy, SignalValidator, StepBuilder, StepError,
-        StepOutcome, StepResult, Storage, SuspendReason, WorkerConfig, WorkerHandle, Workflow,
-        WorkflowContext, WorkflowHandle, WorkflowRecord, WorkflowStatus, WorkflowSummary,
-        async_trait,
+        ListWorkflowsQuery, ManualClock, ReplayMode, ReplayOutcome, Replayer, RetryPolicy,
+        SignalValidator, StepBuilder, StepError, StepOutcome, StepResult, Storage, SuspendReason,
+        WorkerConfig, WorkerHandle, Workflow, WorkflowContext, WorkflowHandle, WorkflowHistory,
+        WorkflowRecord, WorkflowStatus, WorkflowSummary, async_trait,
     };
 
     #[cfg(feature = "postgres")]

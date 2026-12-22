@@ -137,6 +137,8 @@ All examples run out of the box with zero setup (using `InMemoryStorage` when `D
 * [`order_fulfillment.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/order_fulfillment.rs) — Typed `Workflow` with retries, durable timer, signal-with-timeout, and journal inspection (`cargo run -p durable-engine --example order_fulfillment`).
 * [`saga_compensation.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/saga_compensation.rs) — Catching terminal business failures (`err.is_business_error()`) and running idempotent compensation steps safely across replays (`cargo run -p durable-engine --example saga_compensation`).
 * [`testing_manual_clock.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/testing_manual_clock.rs) — Deterministic testing of a 24-hour durable sleep and signal timeout in milliseconds using `InMemoryStorage::with_manual_clock()` (`cargo run -p durable-engine --example testing_manual_clock`).
+* [`versioning_and_replay.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/versioning_and_replay.rs) — Zero-downtime V1 → V2 (`ctx.patched`) → V3 (`ctx.deprecate_patch`) workflow evolution paired with offline `Replayer` CI compatibility checks (`cargo run -p durable-engine --example versioning_and_replay`).
+* [`benchmark.rs`](https://github.com/shellrean/durable-engine-rs/blob/main/crates/durable-engine/examples/benchmark.rs) — Release-mode throughput & latency load benchmark for `InMemoryStorage` and PostgreSQL (`cargo run --release -p durable-engine --example benchmark`; zero-dependency micro-benchmarks via `cargo bench -p durable-engine`).
 
 ## Workspace Crates
 

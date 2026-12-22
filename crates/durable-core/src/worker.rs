@@ -687,6 +687,9 @@ async fn commit_turn_outcome(
                 log_commit_error("suspend", workflow_id, worker_id, err);
             }
         }
+        TurnOutcome::ReachedHistoryEnd { .. } => {
+            unreachable!("ReachedHistoryEnd is only produced in offline replay mode");
+        }
         TurnOutcome::Finished(Err(DurableError::LeaseLost { .. })) => {
             warn!(
                 workflow_id = %workflow_id,

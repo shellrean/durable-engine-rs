@@ -70,6 +70,7 @@ pub mod engine;
 pub mod error;
 pub(crate) mod future;
 pub mod memory;
+pub mod replayer;
 pub mod retry;
 pub mod storage;
 pub mod types;
@@ -81,6 +82,7 @@ pub use context::{StepBuilder, WorkflowContext};
 pub use engine::{DurableEngine, DurableEngineBuilder, WorkflowHandle};
 pub use error::{DurableError, DurableResult, StepError, StepResult};
 pub use memory::{InMemoryStorage, ManualClock};
+pub use replayer::{ReplayMode, ReplayOutcome, Replayer, WorkflowHistory};
 pub use retry::RetryPolicy;
 pub use storage::{SignalValidator, Storage};
 pub use types::{

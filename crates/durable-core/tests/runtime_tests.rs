@@ -997,3 +997,406 @@ async fn blackholed_renew_lease_aborts_local_execution_at_lease_deadline() {
         start.elapsed()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Workflow Versioning (patched / deprecate_patch) & Offline Replayer Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn patch_full_three_phase_lifecycle_v1_v2_v3_v4() {
+    use durable_core::{ReplayMode, ReplayOutcome, Replayer, WorkflowHistory};
+
+    let (storage, clock) = InMemoryStorage::with_manual_clock(Utc::now());
+
+    // V1: step-1 -> sleep(1h) -> step-2
+    let engine_v1 = DurableEngine::builder(storage.clone())
+        .register_fn("order-wf", |ctx: WorkflowContext, id: String| async move {
+            let a: String = ctx
+                .step("reserve", || async { Ok(format!("res-{id}")) })
+                .no_retry()
+                .await?;
+            ctx.sleep("cooldown", Duration::from_secs(3600)).await?;
+            let b: String = ctx
+                .step("ship", || async { Ok(format!("{a}:shipped-v1")) })
+                .no_retry()
+                .await?;
+            Ok(b)
+        })
+        .build();
+
+    // Start V1 workflow and suspend on cooldown timer.
+    let v1_wf = engine_v1
+        .start_by_name("order-wf", "ord-1".to_string())
+        .await
+        .unwrap();
+    assert!(
+        engine_v1
+            .run_once("w-v1", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        storage.get_workflow(&v1_wf).await.unwrap().unwrap().status,
+        WorkflowStatus::Suspended
+    );
+
+    // Phase 1 (V2): deploy `ctx.patched("add-fraud-check")` BEFORE cooldown.
+    let engine_v2 = DurableEngine::builder(storage.clone())
+        .register_fn("order-wf", |ctx: WorkflowContext, id: String| async move {
+            let a: String = ctx
+                .step("reserve", || async { Ok(format!("res-{id}")) })
+                .no_retry()
+                .await?;
+            let fraud = if ctx.patched("add-fraud-check").await? {
+                ctx.step("fraud-check", || async { Ok("clean".to_string()) })
+                    .no_retry()
+                    .await?
+            } else {
+                "skipped".to_string()
+            };
+            ctx.sleep("cooldown", Duration::from_secs(3600)).await?;
+            let b: String = ctx
+                .step("ship", || async { Ok(format!("{a}:{fraud}:shipped")) })
+                .no_retry()
+                .await?;
+            Ok(b)
+        })
+        .build();
+
+    // Advance clock before starting V2 so v1_wf (wake_at = t0+3600s) matures strictly before
+    // v2_wf (wake_at = t0+3610s), avoiding any tie-break ambiguity on claim order.
+    clock.advance(Duration::from_secs(10));
+
+    // Start a brand-new workflow on V2 -> runs fraud-check, records Patch, suspends on cooldown.
+    let v2_wf = engine_v2
+        .start_by_name("order-wf", "ord-2".to_string())
+        .await
+        .unwrap();
+    assert!(
+        engine_v2
+            .run_once("w-v2", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    let v2_journal_mid = storage.get_journal(&v2_wf).await.unwrap();
+    assert!(v2_journal_mid.iter().any(|e| matches!(
+        &e.kind,
+        EntryKind::Patch { id } if id == "add-fraud-check"
+    )));
+
+    // Advance to t0+3605s: ONLY v1_wf is due; V2 worker resumes it on the legacy `false` branch!
+    clock.advance(Duration::from_secs(3595));
+    assert!(
+        engine_v2
+            .run_once("w-v2", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    let v1_out: String = engine_v2
+        .wait_for_result(&v1_wf, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(v1_out, "res-ord-1:skipped:shipped");
+
+    // Phase 2 (V3): all V1 workflows finished -> switch to `ctx.deprecate_patch("add-fraud-check")`.
+    let engine_v3 = DurableEngine::builder(storage.clone())
+        .register_fn("order-wf", |ctx: WorkflowContext, id: String| async move {
+            let a: String = ctx
+                .step("reserve", || async { Ok(format!("res-{id}")) })
+                .no_retry()
+                .await?;
+            ctx.deprecate_patch("add-fraud-check").await?;
+            let fraud: String = ctx
+                .step("fraud-check", || async { Ok("clean".to_string()) })
+                .no_retry()
+                .await?;
+            ctx.sleep("cooldown", Duration::from_secs(3600)).await?;
+            let b: String = ctx
+                .step("ship", || async { Ok(format!("{a}:{fraud}:shipped")) })
+                .no_retry()
+                .await?;
+            Ok(b)
+        })
+        .build();
+
+    // Advance to t0+3615s: v2_wf becomes due; V3 resumes it (consuming Patch marker) and completes!
+    clock.advance(Duration::from_secs(10));
+    assert!(
+        engine_v3
+            .run_once("w-v3", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    let v2_out: String = engine_v3
+        .wait_for_result(&v2_wf, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(v2_out, "res-ord-2:clean:shipped");
+
+    // Brand-new workflow on V3 writes NO Patch marker!
+    let v3_wf = engine_v3
+        .start_by_name("order-wf", "ord-3".to_string())
+        .await
+        .unwrap();
+    assert!(
+        engine_v3
+            .run_once("w-v3", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    clock.advance(Duration::from_secs(3601));
+    assert!(
+        engine_v3
+            .run_once("w-v3", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    let v3_out: String = engine_v3
+        .wait_for_result(&v3_wf, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(v3_out, "res-ord-3:clean:shipped");
+    let v3_journal = storage.get_journal(&v3_wf).await.unwrap();
+    assert!(
+        !v3_journal
+            .iter()
+            .any(|e| matches!(e.kind, EntryKind::Patch { .. })),
+        "deprecate_patch must not write Patch markers on new runs"
+    );
+
+    // Phase 3 (V4): remove `deprecate_patch` completely -> replays V3 history cleanly in Replayer!
+    let replayer_v4 =
+        Replayer::new().register_fn("order-wf", |ctx: WorkflowContext, id: String| async move {
+            let a: String = ctx
+                .step("reserve", || async { Ok(format!("res-{id}")) })
+                .no_retry()
+                .await?;
+            let fraud: String = ctx
+                .step("fraud-check", || async { Ok("clean".to_string()) })
+                .no_retry()
+                .await?;
+            ctx.sleep("cooldown", Duration::from_secs(3600)).await?;
+            let b: String = ctx
+                .step("ship", || async { Ok(format!("{a}:{fraud}:shipped")) })
+                .no_retry()
+                .await?;
+            Ok(b)
+        });
+    let v3_rec = storage.get_workflow(&v3_wf).await.unwrap().unwrap();
+    let v3_hist = WorkflowHistory::from_record(&v3_rec, v3_journal);
+    let outcome = replayer_v4
+        .replay(&v3_hist, ReplayMode::Strict)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, ReplayOutcome::Completed(v) if v == json!("res-ord-3:clean:shipped"))
+    );
+}
+
+#[tokio::test]
+async fn repeated_patched_calls_are_memoized_and_multiple_patches_coexist() {
+    let storage = InMemoryStorage::new();
+    let engine = DurableEngine::builder(storage.clone())
+        .register_fn("multi-patch", |ctx: WorkflowContext, _: ()| async move {
+            let p1_first = ctx.patched("patch-a").await?;
+            let p1_second = ctx.patched("patch-a").await?;
+            assert_eq!(p1_first, p1_second);
+            let p2 = ctx.patched("patch-b").await?;
+            let p1_third = ctx.patched("patch-a").await?;
+            assert_eq!(p1_first, p1_third);
+            Ok((p1_first, p2))
+        })
+        .build();
+
+    let wf_id = engine.start_by_name("multi-patch", ()).await.unwrap();
+    assert!(
+        engine
+            .run_once("w", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+
+    let out: (bool, bool) = engine
+        .wait_for_result(&wf_id, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(out, (true, true));
+
+    let journal = storage.get_journal(&wf_id).await.unwrap();
+    assert_eq!(
+        journal.len(),
+        2,
+        "repeated patched('patch-a') must write only ONE Patch marker"
+    );
+    assert_eq!(
+        journal[0].kind,
+        EntryKind::Patch {
+            id: "patch-a".into()
+        }
+    );
+    assert_eq!(
+        journal[1].kind,
+        EntryKind::Patch {
+            id: "patch-b".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn replayer_never_executes_live_closures_in_strict_or_partial_mode() {
+    use durable_core::{ReplayMode, ReplayOutcome, Replayer, WorkflowHistory};
+
+    let storage = InMemoryStorage::new();
+    let v1_engine = DurableEngine::builder(storage.clone())
+        .register_fn("invoice", |ctx: WorkflowContext, n: u32| async move {
+            let v: u32 = ctx
+                .step("calc", move || async move { Ok(n * 2) })
+                .no_retry()
+                .await?;
+            Ok(v)
+        })
+        .build();
+
+    let wf_id = v1_engine.start_by_name("invoice", 21u32).await.unwrap();
+    assert!(
+        v1_engine
+            .run_once("w", Duration::from_secs(30), Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    let rec = storage.get_workflow(&wf_id).await.unwrap().unwrap();
+    let journal = storage.get_journal(&wf_id).await.unwrap();
+    let history = WorkflowHistory::from_record(&rec, journal);
+
+    // JSON round-trip check.
+    let json_str = serde_json::to_string(&history).unwrap();
+    let parsed = WorkflowHistory::from_json(&json_str).unwrap();
+    assert_eq!(parsed.workflow_id, history.workflow_id);
+    assert_eq!(parsed.journal.len(), 1);
+
+    // Broken V2 renames step -> NonDeterminism AND closure must NEVER execute.
+    let side_effects = Arc::new(AtomicU32::new(0));
+    let se = Arc::clone(&side_effects);
+    let broken_replayer =
+        Replayer::new().register_fn("invoice", move |ctx: WorkflowContext, n: u32| {
+            let se = Arc::clone(&se);
+            async move {
+                let v: u32 = ctx
+                    .step("renamed-calc", move || {
+                        let se = Arc::clone(&se);
+                        async move {
+                            se.fetch_add(1, Ordering::SeqCst);
+                            Ok(n * 2)
+                        }
+                    })
+                    .no_retry()
+                    .await?;
+                Ok(v)
+            }
+        });
+    let err = broken_replayer
+        .replay(&parsed, ReplayMode::Strict)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DurableError::NonDeterminism { .. }));
+    assert_eq!(side_effects.load(Ordering::SeqCst), 0);
+
+    // V2 adds an unpatched extra step at the end -> Strict fails with NonDeterminism,
+    // Partial returns ReachedHistoryEnd, and closure NEVER runs in either mode!
+    let se2 = Arc::clone(&side_effects);
+    let extended_replayer =
+        Replayer::new().register_fn("invoice", move |ctx: WorkflowContext, n: u32| {
+            let se2 = Arc::clone(&se2);
+            async move {
+                let v: u32 = ctx
+                    .step("calc", move || async move { Ok(n * 2) })
+                    .no_retry()
+                    .await?;
+                let extra: u32 = ctx
+                    .step("new-tail-step", move || {
+                        let se2 = Arc::clone(&se2);
+                        async move {
+                            se2.fetch_add(1, Ordering::SeqCst);
+                            Ok(v + 1)
+                        }
+                    })
+                    .no_retry()
+                    .await?;
+                Ok(extra)
+            }
+        });
+
+    let strict_err = extended_replayer
+        .replay(&parsed, ReplayMode::Strict)
+        .await
+        .unwrap_err();
+    assert!(matches!(strict_err, DurableError::NonDeterminism { .. }));
+
+    let partial_out = extended_replayer
+        .replay(&parsed, ReplayMode::Partial)
+        .await
+        .unwrap();
+    assert!(matches!(
+        partial_out,
+        ReplayOutcome::ReachedHistoryEnd {
+            replayed_entries: 1,
+            ref next_operation,
+        } if next_operation == "step:new-tail-step"
+    ));
+    assert_eq!(side_effects.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn replayer_partial_mode_surfaces_suspended_timer_and_signal() {
+    use durable_core::{ReplayMode, ReplayOutcome, WorkflowHistory};
+
+    let storage = InMemoryStorage::new();
+    let engine = DurableEngine::builder(storage.clone())
+        .register_fn("wait-timer", |ctx: WorkflowContext, _: ()| async move {
+            ctx.step("s0", || async { Ok(1u32) }).no_retry().await?;
+            ctx.sleep("long-wait", Duration::from_secs(3600)).await?;
+            Ok(())
+        })
+        .register_fn("wait-sig", |ctx: WorkflowContext, _: ()| async move {
+            ctx.step("s0", || async { Ok(1u32) }).no_retry().await?;
+            let _: String = ctx.wait_signal("approved").await?;
+            Ok(())
+        })
+        .build();
+
+    let id_timer = engine.start_by_name("wait-timer", ()).await.unwrap();
+    engine
+        .run_once("w", Duration::from_secs(30), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let timer_hist = WorkflowHistory::from_record(
+        &storage.get_workflow(&id_timer).await.unwrap().unwrap(),
+        storage.get_journal(&id_timer).await.unwrap(),
+    );
+    let out_timer = engine
+        .replay_history(&timer_hist, ReplayMode::Partial)
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_timer,
+        ReplayOutcome::Suspended(SuspendReason::Timer { .. })
+    ));
+
+    let id_sig = engine.start_by_name("wait-sig", ()).await.unwrap();
+    engine
+        .run_once("w", Duration::from_secs(30), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let sig_hist = WorkflowHistory::from_record(
+        &storage.get_workflow(&id_sig).await.unwrap().unwrap(),
+        storage.get_journal(&id_sig).await.unwrap(),
+    );
+    let out_sig = engine
+        .replay_history(&sig_hist, ReplayMode::Partial)
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_sig,
+        ReplayOutcome::Suspended(SuspendReason::Signal { ref name }) if name == "approved"
+    ));
+}

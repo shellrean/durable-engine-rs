@@ -20,12 +20,18 @@ use crate::context::WorkflowContext;
 use crate::error::DurableResult;
 use crate::types::SuspendReason;
 
-/// Result of driving a workflow future for a single worker turn.
+/// Result of driving a workflow future for a single worker or replay turn.
 pub(crate) enum TurnOutcome<T> {
     /// Workflow returned a terminal result (`Ok(output)` or `Err(error)`).
     Finished(DurableResult<T>),
     /// Workflow parked on a durable timer or external signal.
     Suspended(SuspendReason),
+    /// In partial replay mode, workflow replayed all recorded entries and reached
+    /// the next unrecorded live operation without executing it.
+    ReachedHistoryEnd {
+        replayed_entries: usize,
+        next_operation: String,
+    },
 }
 
 /// Future interceptor that converts durable `Poll::Pending` parks into [`TurnOutcome::Suspended`]
@@ -61,6 +67,12 @@ where
             Poll::Pending => {
                 if let Some(err) = self.ctx.take_fatal_error() {
                     return Poll::Ready(TurnOutcome::Finished(Err(err)));
+                }
+                if let Some((replayed_entries, next_operation)) = self.ctx.take_history_end() {
+                    return Poll::Ready(TurnOutcome::ReachedHistoryEnd {
+                        replayed_entries,
+                        next_operation,
+                    });
                 }
                 if let Some(reason) = self.ctx.take_ready_suspend() {
                     return Poll::Ready(TurnOutcome::Suspended(reason));

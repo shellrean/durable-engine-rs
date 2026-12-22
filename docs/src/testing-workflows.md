@@ -77,6 +77,69 @@ cargo run -p durable-engine --example testing_manual_clock
 
 For end-to-end worker tests with `engine.spawn_worker(...)`, use `WorkerHandle::abort()` to abruptly cancel in-flight workflow and heartbeat tasks and watch a second worker reclaim and finish the workflow.
 
+## CI Replay Compatibility Testing (`Replayer`)
+
+Before deploying updated workflow code over running or suspended production instances, verify replay compatibility offline in CI using [`Replayer`](https://docs.rs/durable-core/latest/durable_core/struct.Replayer.html) and [`WorkflowHistory`](https://docs.rs/durable-core/latest/durable_core/struct.WorkflowHistory.html).
+
+> **Safety guarantee**: `Replayer` executes against an internal sentinel `ReplayOnlyStorage` and **never runs live step closures or touches a database**. Any attempt to execute an unrecorded step, timer, signal, or side effect stops immediately before invoking user closures.
+
+### `ReplayMode::Strict` vs `ReplayMode::Partial`
+
+| Mode | Intended snapshot | Behavior at end of recorded journal |
+| --- | --- | --- |
+| `ReplayMode::Strict` | Completed (or terminally failed) workflow snapshots | Every operation must replay from `journal`, **and** every recorded entry in `journal` must be consumed before completion (catching deleted trailing steps as well as inserted or renamed steps). Attempting a live op or leaving unconsumed entries returns `Err(DurableError::NonDeterminism { .. })`. |
+| `ReplayMode::Partial` | In-flight or suspended workflow snapshots | Every recorded entry must still match deterministically (`Err(DurableError::NonDeterminism { .. })` on mismatch). Parking on a recorded wait returns `Ok(ReplayOutcome::Suspended(reason))`; reaching the end of history before the next live operation stops cleanly and returns `Ok(ReplayOutcome::ReachedHistoryEnd { replayed_entries, next_operation })`. |
+
+In **both** modes, determinism violations are returned as `Err(DurableError::NonDeterminism { .. })`, so `assert!(replayer.replay(&history, mode).await.is_ok())` fails CI on any compatibility regression. Expected business errors returned by the workflow after deterministic replay are surfaced as `Ok(ReplayOutcome::Failed(err))`.
+
+### Using `Replayer` and `DurableEngine` Helpers
+
+You can construct a standalone `Replayer` (no `Storage` required) or call the convenience helpers directly on an existing `DurableEngine`:
+
+```rust
+use durable_engine::prelude::*;
+
+#[tokio::test]
+async fn production_histories_replay_cleanly() -> DurableResult<()> {
+    // 1. Standalone offline Replayer (supports typed `Workflow` or `register_fn`):
+    let replayer = Replayer::new()
+        .register(OrderWorkflowV2);
+
+    // Exported directly from `durable-ui`'s `GET /api/workflows/{id}` or "Copy History JSON":
+    let snapshot_json = include_str!("fixtures/order_v1_completed.json");
+
+    let outcome = replayer
+        .replay_json(snapshot_json, ReplayMode::Strict)
+        .await?;
+    assert!(matches!(outcome, ReplayOutcome::Completed(_)));
+
+    // 2. Or parse explicitly with `WorkflowHistory::from_json` / `from_record`:
+    let in_flight = WorkflowHistory::from_json(include_str!("fixtures/order_v1_suspended.json"))?;
+    let partial = replayer.replay(&in_flight, ReplayMode::Partial).await?;
+    assert!(matches!(
+        partial,
+        ReplayOutcome::Suspended(_) | ReplayOutcome::ReachedHistoryEnd { .. }
+    ));
+
+    // 3. Or replay directly via an existing DurableEngine:
+    // engine.replay_history(&in_flight, ReplayMode::Partial).await?;
+    // engine.replay_journal::<OrderWorkflowV2>(&input, journal, ReplayMode::Strict).await?;
+    Ok(())
+}
+```
+
+### Exporting Production Snapshots from `durable-ui`
+
+`WorkflowHistory::from_json` accepts **both** the direct `WorkflowHistory` JSON shape and the `{ "record": ..., "journal": [...] }` JSON returned by `durable-ui`'s `GET /api/workflows/{id}` endpoint (or copied with the **Copy History JSON** button in the workflow detail panel). Check representative snapshots into your test suite so every pull request validates backwards compatibility automatically.
+
+If you need to pin a specific simulated clock during timer replay, chain `.with_replay_time(timestamp)` on `Replayer` (by default `Replayer` infers timer completion from the recorded journal structure so both `ManualClock` and suspended-timer snapshots replay cleanly regardless of current wall-clock time).
+
+See the full runnable example in `crates/durable-engine/examples/versioning_and_replay.rs`:
+
+```bash
+cargo run -p durable-engine --example versioning_and_replay
+```
+
 ## Validating Custom `Storage` Backends (`conformance::run_all`)
 
 If you implement [`Storage`](https://docs.rs/durable-core/latest/durable_core/trait.Storage.html) for another database (for example, SQLite, MySQL, FoundationDB, or DynamoDB), enable the `conformance` feature on `durable-core` in `[dev-dependencies]` and run the official 11-test conformance suite against your backend:

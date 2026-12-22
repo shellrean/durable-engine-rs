@@ -15,6 +15,8 @@ Each workflow instance owns an append-only journal of ordered `JournalEntry` row
 | `ctx.now()` | `EntryKind::SideEffect { name: "clock:now", value }` |
 | `ctx.uuid()` | `EntryKind::SideEffect { name: "uuid:v4", value }` |
 | `ctx.side_effect(name, f)` | `EntryKind::SideEffect { name, value }` |
+| `ctx.patched(id)` | `EntryKind::Patch { id }` (live runs & patched replays only; legacy histories return `Ok(false)` without advancing cursor) |
+| `ctx.deprecate_patch(id)` | Consumes optional `EntryKind::Patch { id }` on replay; writes no marker on live runs |
 
 When a worker claims a workflow:
 1. Storage returns `ClaimedWorkflow { record, journal, claimed_at }`.
@@ -79,7 +81,7 @@ Replaying a journal checks both the entry kind (`step`, `timer`, `signal`, `side
 - Remove or reorder `ctx.*` calls.
 - Branch on non-deterministic state (e.g., `HashMap` iteration order or an un-journaled config flag) to decide which steps to run.
 
-When deploying breaking workflow graph changes, introduce a new `Workflow::NAME` version (for example `"order-fulfillment-v2"`) while keeping `"order-fulfillment-v1"` registered until existing v1 instances drain.
+When deploying workflow changes while instances are still running or suspended, use [`ctx.patched` & `ctx.deprecate_patch`](#evolving-long-running-workflows-ctxpatched--ctxdeprecate_patch) below to keep older histories replay-safe — or introduce a new `Workflow::NAME` for major input/output schema rewrites.
 
 ### 5. Do not mutate `WorkflowContext` concurrently or recursively
 
@@ -90,3 +92,72 @@ When deploying breaking workflow graph changes, introduce a new `Workflow::NAME`
 ### 6. Never swallow runtime/control-flow errors
 
 `DurableError::LeaseLost`, `DurableError::NonDeterminism`, `DurableError::DuplicateSeq`, and `DurableError::Storage` are runtime errors, not business errors. `WorkflowContext` enforces a sticky `fatal_error` so even if user code accidentally ignores an error, `DurableFuture` aborts the turn on the next poll — however, you should always check `err.is_business_error()` when catching step failures (see [Steps, Retries & Sagas](steps-retries-sagas.md)).
+
+## Evolving Long-Running Workflows (`ctx.patched` & `ctx.deprecate_patch`)
+
+Workflows that sleep for days or wait on human approvals frequently outlive individual deployments. Rather than forcing a brand-new `Workflow::NAME` for every logic tweak, `durable-engine` provides Temporal-style in-place patching via `ctx.patched(id)` and `ctx.deprecate_patch(id)` backed by `EntryKind::Patch { id }`.
+
+> **Zero SQL migration required**: `EntryKind::Patch { id }` serializes inside the existing `JSONB` `durable_journal.kind` column as `{"kind": "patch", "id": "<id>"}`.
+
+### The 3-Phase Safe Upgrade Lifecycle
+
+Suppose `OrderWorkflow` originally ran `reserve-inventory` → `cooling-period` → `ship-order`, and you want to insert a new `fraud-check` step before `cooling-period` while V1 instances are already parked on `cooling-period`.
+
+#### Phase 1 — Deploy `ctx.patched("add-fraud-check")`
+
+```rust
+let reservation = ctx
+    .step("reserve-inventory", || async { Ok(format!("res-{order_id}")) })
+    .await?;
+
+let fraud_status = if ctx.patched("add-fraud-check").await? {
+    ctx.step("fraud-check", || async { Ok("verified".to_string()) })
+        .await?
+} else {
+    "legacy-bypass".to_string()
+};
+
+ctx.sleep("cooling-period", ONE_HOUR).await?;
+```
+
+How `ctx.patched("add-fraud-check")` behaves across all cases:
+- **Replaying an in-flight V1 workflow**: The next recorded journal entry at `cursor` is `Timer { name: "cooling-period" }` (not `Patch { id: "add-fraud-check" }`). `ctx.patched` **does not advance `cursor`**, caches `false` for `"add-fraud-check"`, and returns `Ok(false)` so the workflow safely follows the legacy branch.
+- **Starting a brand-new V2 workflow**: `cursor == journal.len()` (live frontier). `ctx.patched` appends `EntryKind::Patch { id: "add-fraud-check" }` to the journal, caches `true`, and returns `Ok(true)`.
+- **Replaying a V2 workflow**: The entry at `cursor` matches `EntryKind::Patch { id: "add-fraud-check" }`. `ctx.patched` advances `cursor += 1`, caches `true`, and returns `Ok(true)`.
+
+#### Phase 2 — Deploy `ctx.deprecate_patch("add-fraud-check")`
+
+Once all pre-patch V1 workflows have finished (verify via `durable-ui` or `Storage::list_workflows_page`), remove the legacy `else` branch and replace `ctx.patched` with `ctx.deprecate_patch`:
+
+```rust
+let reservation = ctx
+    .step("reserve-inventory", || async { Ok(format!("res-{order_id}")) })
+    .await?;
+
+ctx.deprecate_patch("add-fraud-check").await?;
+let fraud_status: String = ctx
+    .step("fraud-check", || async { Ok("verified".to_string()) })
+    .await?;
+
+ctx.sleep("cooling-period", ONE_HOUR).await?;
+```
+
+- **Replaying an in-flight V2 workflow**: Consumes the recorded `EntryKind::Patch { id: "add-fraud-check" }` marker (`cursor += 1`) cleanly.
+- **Starting a new V3 workflow**: Writes **no** `Patch` marker to the journal.
+
+#### Phase 3 — Remove `ctx.deprecate_patch("add-fraud-check")`
+
+Once all V2 workflows carrying the `Patch` marker have completed, delete the `ctx.deprecate_patch("add-fraud-check").await?;` line completely. All remaining V3 histories contain no `Patch` marker and replay cleanly.
+
+### Memoization & Multiple Patches
+
+- **Memoized per run**: Calling `ctx.patched("add-fraud-check").await?` multiple times in the same workflow turn returns the cached `bool` decision without writing duplicate `EntryKind::Patch` entries — useful when one feature flag guards two separate code blocks in the same workflow.
+- **Multiple independent patches**: You can introduce as many distinct patch IDs as needed (`"add-fraud-check"`, `"notify-slack-v2"`, etc.); each is tracked independently by ID.
+
+### When to Still Use a New `Workflow::NAME`
+
+Use a new `Workflow::NAME` (for example `"order-fulfillment-v2"`) instead of `ctx.patched` when:
+- `Workflow::Input` or `Workflow::Output` changes incompatibly (breaking `serde` deserialization of persisted `input`/`output` JSONB).
+- You are replacing most of the workflow control-flow graph and want a clean slate while letting old runs drain on the previous registration.
+
+Always pair workflow upgrades with offline CI history checks using [`Replayer`](testing-workflows.md#ci-replay-compatibility-testing-replayer), and see the complete runnable walkthrough in `crates/durable-engine/examples/versioning_and_replay.rs`.

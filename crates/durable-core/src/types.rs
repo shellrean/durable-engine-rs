@@ -159,6 +159,8 @@ pub enum EntryKind {
     Timeout { name: String },
     /// Deterministic side effect such as `ctx.now()` or `ctx.uuid()`.
     SideEffect { name: String, value: Value },
+    /// Workflow versioning marker recorded by `WorkflowContext::patched`.
+    Patch { id: String },
 }
 
 impl EntryKind {
@@ -170,6 +172,7 @@ impl EntryKind {
             EntryKind::Signal { name, .. } => format!("signal:{name}"),
             EntryKind::Timeout { name } => format!("timeout:{name}"),
             EntryKind::SideEffect { name, .. } => format!("side_effect:{name}"),
+            EntryKind::Patch { id } => format!("patch:{id}"),
         }
     }
 }
