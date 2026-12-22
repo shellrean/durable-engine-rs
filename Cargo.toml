@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/durable-core",
     "crates/durable-postgres",
+    "crates/durable-ui",
     "crates/durable-engine",
 ]
 
@@ -16,6 +17,7 @@ categories = ["asynchronous", "database", "concurrency"]
 
 [workspace.dependencies]
 async-trait = "0.1"
+axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 durable-core = { version = "0.1.0", path = "crates/durable-core" }
 durable-postgres = { version = "0.1.0", path = "crates/durable-postgres" }

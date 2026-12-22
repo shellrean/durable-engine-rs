@@ -34,10 +34,10 @@ Dependency direction is strictly one-way:
   durable-engine  (facade, examples, integration tests)
      |       \
      v        v
-durable-core  durable-postgres
-                   |
-                   v
-             durable-core
+durable-core  durable-postgres        durable-ui (Axum monitoring UI + CLI)
+     ^             |                    |     |
+     |             v                    v     v
+     +------- durable-core <------------+   durable-postgres (optional)
 ```
 
 ### `crates/durable-core`
@@ -62,6 +62,14 @@ PostgreSQL implementation of `durable_core::Storage` using `sqlx`.
 
 * `migrations/0001_init.sql`: Schema for `durable_workflows`, `durable_journal`, and `durable_signals`, including partial indexes on active states so completed history does not slow down polling.
 * `src/lib.rs`: `PostgresStorage` (`connect`, `from_pool`, `migrate`) and all SQL transactions.
+
+### `crates/durable-ui`
+
+Optional web monitoring UI and JSON API built on Axum.
+
+* `src/lib.rs`: `durable_ui::router(storage)` and `durable_ui::serve(addr, storage)`, exposing `/api/summary`, `/api/workflows`, `/api/workflows/{id}`, `/api/workflows/{id}/signals`, and `/api/workflows/{id}/cancel`.
+* `src/main.rs`: Standalone `durable-ui` binary supporting PostgreSQL (`DATABASE_URL`) and `--demo` in-memory mode.
+* `assets/index.html`: Self-contained single-file HTML/CSS/JS frontend embedded at compile time via `include_str!`.
 
 ### `crates/durable-engine`
 

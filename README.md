@@ -127,7 +127,23 @@ More runnable code can be found in [`crates/durable-engine/examples/order_fulfil
 
 * [`durable-core`](crates/durable-core): Core replay engine, `Workflow` trait, worker runtime, `Storage` trait, and `InMemoryStorage`.
 * [`durable-postgres`](crates/durable-postgres): PostgreSQL `Storage` implementation built on `sqlx`.
+* [`durable-ui`](crates/durable-ui): Embedded web monitoring UI (Axum router and standalone binary) for inspecting workflows, journals, signals, and cancellations.
 * [`durable-engine`](crates/durable-engine): Top-level facade crate re-exporting `durable-core` and `durable-postgres` (via the default `postgres` feature).
+
+## Monitoring UI
+
+Run the standalone monitoring UI against PostgreSQL or in-memory demo mode:
+
+```bash
+# Demo mode (no database required)
+cargo run -p durable-ui --bin durable-ui -- --demo
+
+# Connected to PostgreSQL
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/durable \
+  cargo run -p durable-ui --bin durable-ui
+```
+
+Or mount it inside an existing Axum server with `Router::new().nest("/durable", durable_ui::router(storage))`.
 
 ## Running Tests
 
